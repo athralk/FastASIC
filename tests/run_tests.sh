@@ -277,6 +277,10 @@ if command -v iverilog > /dev/null && command -v yosys > /dev/null; then
             check "$(basename "$f") --adder $style" 0 "PASS" bash "$DIR/cosim.sh" "$BIN" "$f" 20000 --adder "$style"
         done
     done
+    # clocked designs: blocking temporaries in branches, registers a reset leaves alone, a bypassed stage
+    for f in "$DIR"/seq/branch_temps.v "$DIR"/seq/blocking_in_clocked.v; do
+        check "$(basename "$f") (clocked)" 0 "PASS" bash "$DIR/cosim.sh" "$BIN" "$f" 4000
+    done
     export COSIM_MUTATE='1,/~\(/s/~\(/(/'
     check "co-simulation catches a planted bug (an inversion removed)" 1 "FAIL" bash "$DIR/cosim.sh" "$BIN" "$DIR/lang/multipliers.v" 20000
     unset COSIM_MUTATE

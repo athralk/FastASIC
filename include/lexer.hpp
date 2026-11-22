@@ -4,7 +4,7 @@
 
 enum class TokenType {
     MODULE, ENDMODULE, INPUT, OUTPUT, WIRE, ASSIGN, PARAMETER, LOCALPARAM,
-    IDENTIFIER, NUMBER, SYMBOL, END_OF_FILE
+    IDENTIFIER, NUMBER, STRING, SYMBOL, END_OF_FILE
 };
 
 struct Token {
@@ -23,6 +23,7 @@ class VerilogLexer {
     void skipWhitespaceAndComments();
     void skipDirective();
     Token lexNumber();
+    Token lexString();
 
 public:
     explicit VerilogLexer(std::string source);
