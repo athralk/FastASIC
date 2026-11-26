@@ -1,5 +1,6 @@
 // Detailed router: track grid, pin access, negotiated A* routing inside the global-route guides
 #include "../include/droute.hpp"
+#include "../include/generated_pdk_rules.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -14,6 +15,9 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+
+namespace LR = fastasic::lean_rules;
 
 namespace {
 
@@ -103,6 +107,8 @@ bool pickVia(const Lef& lef, int lower, int upper, bool want_bottom_horizontal, 
 struct Pin {
     std::vector<Node> terms;     // grid nodes that connect to the pin
     double cx = 0, cy = 0;       // centre, for ordering
+    int comp = -1;               // index into fp.components (-1: top-level port)
+    int cell_pin = -1;           // index into the instance's cell pins
 };
 
 struct RNet {
@@ -201,6 +207,20 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     // Metal1 -> Metal2 also with a vertical Metal1 pad (Via1_YY), for narrow vertical pins
     ViaPick via1v;
     bool have_via1v = pickVia(lef, G.lef[0], G.lef[1], false, G.hor[1], via1v);
+
+    // R2 cross-pad vias (Via1_XX / Via2_XX: both pads horizontal). A cross pad on the
+    // vertical M2 layer keeps 0.21 um to a same-track cross pad or wire end, so Lean
+    // tables kM2SameTrackOk / kM2AdjTrackOk certify adjacent different-net M2 nodes.
+    // M3 keeps the strict along-only rule (proved: ihp_m3_cross_pad_illegal).
+    int m2_lef = lef.layerIndex("Metal2");
+    int m2l = -1;
+    for (int l = 1; l < G.nl; ++l) if (G.lef[l] == m2_lef) m2l = l;
+    bool m2_vertical = m2l >= 1 && m2l < G.nl && !G.hor[m2l];
+    ViaPick via1x, via2x;
+    bool have_via1x = opt.m2_cross && m2l == 1 && m2_vertical && pickVia(lef, G.lef[0], G.lef[1], true, true, via1x);
+    bool have_via2x = false;
+    if (opt.m2_cross && m2l >= 1 && m2_vertical && m2l + 1 < G.nl)
+        have_via2x = pickVia(lef, G.lef[m2l], G.lef[m2l + 1], true, true, via2x);
 
     // Drawn wire width per layer: as wide as the via pads across the track (Via2/Via3 bottom pads
     // are 0.21 um against a 0.20 um minimum wire), so wire and pads never form 5 nm steps
@@ -301,7 +321,8 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     // Macro pins on the first vertical layer at the macro's bottom edge (IHP SRAMs: 0.26 um squares
     // 0.51 um apart, off the 0.48 um tracks) are reached by an escape instead of the grid
     auto escapeShape = [&](const FpComponent& c, const Rect& r, int l) {
-        return c.macro->cls == MacroClass::BLOCK && c.orient == Orient::N && l == 1 && !G.hor[1] && r.y0 <= c.y + lef.manufacturing_grid;
+        return c.macro->cls == MacroClass::BLOCK && (c.orient == Orient::N || c.orient == Orient::FN) && l == 1 && !G.hor[1] &&
+               r.y0 <= c.y + lef.manufacturing_grid;
     };
     // Pins block nearby nodes only for other nets: those nodes are reserved for the pin's net
     // (netlist numbering here; remapped to router indices below). Near pins of two nets: blocked.
@@ -564,7 +585,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
             }
             std::sort(wants.begin(), wants.end(), [](const Want& a, const Want& b) { return a.px < b.px; });
             int jtop = static_cast<int>(std::upper_bound(G.ys.begin(), G.ys.end(), c.y - clear) - G.ys.begin()) - 1;
-            std::vector<std::vector<std::tuple<Dbu, Dbu, int>>> levels(24);   // (lo, hi, net) per level
+            std::vector<std::vector<std::tuple<Dbu, Dbu, int>>> levels(48);   // (lo, hi, net) per level
             for (const Want& w : wants) {
                 int xi = static_cast<int>(std::lower_bound(G.xs.begin(), G.xs.end(), w.px) - G.xs.begin());
                 if (xi >= G.nx || (xi > 0 && w.px - G.xs[xi - 1] < G.xs[xi] - w.px)) xi--;
@@ -723,6 +744,8 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                                                           inst.cell->pins[k].name.c_str(), c.macro->name.c_str(), orientName(c.orient), acc ? (*acc)[k].size() : 0);
                 continue;
             }
+            pin.comp = static_cast<int>(static_cast<size_t>(&c - fp.components.data()));
+            pin.cell_pin = static_cast<int>(k);
             pins_of[net].push_back(std::move(pin));
         }
     }
@@ -748,8 +771,166 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     if (escapes_failed) res.notes.push_back(std::to_string(escapes_failed) + " macro pins found no free escape row");
     if (owner_clash) res.notes.push_back(std::to_string(owner_clash) + " pin nodes claimed by two nets");
 
+    // ------------------------------------------------ R1: Metal1 row-local stitching pre-pass
+    // A 2-pin stdcell-to-stdcell net whose pins share one intra-row M1 track is joined
+    // by a horizontal Metal1 rectangle (zero vias) and skipped by A*. Sizing and clearance
+    // come from the Lean-proved tables: tracks kM1StitchTrackMin..Max, width kM1StitchWidthDbu,
+    // spacing kM1StitchSpaceDbu, min length kM1StitchMinLenDbu (min area).
+    struct Stitch { int net; Dbu x0, x1, y; int comp_a, pin_a, comp_b, pin_b; };
+    std::vector<Stitch> stitches;
+    std::unordered_set<int> stitched;
+    long r1_candidates = 0;   // 2-pin same-row nets examined (R1 ablation denominator)
+    if (opt.m1_stitch && lef.layers[G.lef[0]].name == "Metal1") {
+        const Dbu hw = LR::kM1StitchWidthDbu / 2, sp = LR::kM1StitchSpaceDbu, need = LR::kM1StitchMinLenDbu;
+        // instance pins on placed CORE cells, per signal net
+        std::vector<std::vector<std::pair<int, int>>> insp(nl.netCount());
+        for (size_t ci = 0; ci < fp.components.size(); ++ci) {
+            const FpComponent& c = fp.components[ci];
+            if (!c.placed || c.macro->cls != MacroClass::CORE) continue;
+            const auto& inst = nl.instances[c.instance];
+            for (size_t k = 0; k < inst.pin_net.size(); ++k) {
+                int net = inst.pin_net[k];
+                if (net >= 2) insp[net].push_back({static_cast<int>(ci), static_cast<int>(k)});
+            }
+        }
+        std::vector<char> has_port(nl.netCount(), 0);
+        for (const FpPin& p : fp.pins) {
+            int net = nl.port_bits[p.port_bit].net;
+            if (net >= 2 && static_cast<size_t>(net) < has_port.size()) has_port[net] = 1;
+        }
+        // M1 shapes of one row: every placed component's pin/OBS shapes.
+        // Cached per row origin: (rect, (comp, cell-pin)) or (-1,-1) for OBS.
+        std::map<Dbu, std::vector<std::pair<Rect, std::pair<int, int>>>> row_cache;
+        auto rowShapes = [&](Dbu rowY) -> const std::vector<std::pair<Rect, std::pair<int, int>>>& {
+            auto it = row_cache.find(rowY);
+            if (it != row_cache.end()) return it->second;
+            std::vector<std::pair<Rect, std::pair<int, int>>> out;
+            for (size_t ci = 0; ci < fp.components.size(); ++ci) {
+                const FpComponent& c = fp.components[ci];
+                if (!c.placed || c.y != rowY || c.macro->cls != MacroClass::CORE) continue;
+                const auto& inst = nl.instances[c.instance];
+                for (const LefPin& lp : c.macro->pins) {
+                    int k = -1;
+                    for (size_t q = 0; q < inst.cell->pins.size(); ++q)
+                        if (c.macro->pinIndex(inst.cell->pins[q].name) == c.macro->pinIndex(lp.name)) { k = static_cast<int>(q); break; }
+                    for (const LefShape& s : lp.shapes) {
+                        if (s.layer != G.lef[0]) continue;
+                        out.push_back({placed(c, s), {static_cast<int>(ci), k}});
+                    }
+                }
+                for (const LefShape& s : c.macro->obs) {
+                    if (s.layer != G.lef[0]) continue;
+                    out.push_back({placed(c, s), {-1, -1}});
+                }
+            }
+            // BLOCK macros are tall: any macro overlapping the row band can violate spacing
+            for (size_t ci = 0; ci < fp.components.size(); ++ci) {
+                const FpComponent& c = fp.components[ci];
+                if (!c.placed || c.macro->cls == MacroClass::CORE) continue;
+                if (c.y >= rowY + c.macro->height || c.y + c.macro->height <= rowY) continue;
+                for (const LefShape& s : c.macro->obs) {
+                    if (s.layer != G.lef[0]) continue;
+                    out.push_back({placed(c, s), {-1, -1}});
+                }
+                const auto& inst = nl.instances[c.instance];
+                for (const LefPin& lp : c.macro->pins) {
+                    int k = -1;
+                    for (size_t q = 0; q < inst.cell->pins.size(); ++q)
+                        if (c.macro->pinIndex(inst.cell->pins[q].name) == c.macro->pinIndex(lp.name)) { k = static_cast<int>(q); break; }
+                    for (const LefShape& s : lp.shapes) {
+                        if (s.layer != G.lef[0]) continue;
+                        out.push_back({placed(c, s), {static_cast<int>(ci), k}});
+                    }
+                }
+            }
+            return row_cache.emplace(rowY, std::move(out)).first->second;
+        };
+        std::vector<Rect> committed;   // previously committed stitches in any row
+        for (size_t n = 2; n < insp.size(); ++n) {
+            if (insp[n].size() != 2 || has_port[n]) continue;
+            int cia = insp[n][0].first, ka = insp[n][0].second;
+            int cib = insp[n][1].first, kb = insp[n][1].second;
+            const FpComponent& ca = fp.components[cia], & cb = fp.components[cib];
+            if (ca.y != cb.y) continue;   // different rows
+            ++r1_candidates;
+            Dbu rowY = ca.y, rowH = ca.macro->height;
+            // candidate intra-row M1 tracks: real grid tracks in the Lean-proved range
+            for (Dbu gy : G.ys) {
+                Dbu rel = gy - rowY;
+                if (rel <= 0 || rel >= rowH) continue;
+                Dbu k = (rel + 210) / 420;
+                if (k < LR::kM1StitchTrackMin || k > LR::kM1StitchTrackMax ||
+                    std::llabs(rel - static_cast<Dbu>(k) * 420) > lef.manufacturing_grid) continue;
+                Dbu y = gy;
+                // pin shapes overlapping the track band
+                Dbu xa0 = 0, xa1 = 0, xb0 = 0, xb1 = 0;
+                bool fa = false, fb = false;
+                for (int e = 0; e < 2; ++e) {
+                    const FpComponent& c = e ? cb : ca;
+                    int want = e ? kb : ka;
+                    const auto& inst = nl.instances[c.instance];
+                    int lp = c.macro->pinIndex(inst.cell->pins[want].name);
+                    if (lp < 0) break;
+                    for (const LefShape& s : c.macro->pins[lp].shapes) {
+                        if (s.layer != G.lef[0]) continue;
+                        Rect r = placed(c, s);
+                        if (r.y1 < y - hw || r.y0 > y + hw) continue;
+                        if (e) { xb0 = fb ? std::min(xb0, r.x0) : r.x0; xb1 = fb ? std::max(xb1, r.x1) : r.x1; fb = true; }
+                        else { xa0 = fa ? std::min(xa0, r.x0) : r.x0; xa1 = fa ? std::max(xa1, r.x1) : r.x1; fa = true; }
+                    }
+                }
+                if (!fa || !fb) continue;
+                Dbu x0 = std::min(xa0, xb0), x1 = std::max(xa1, xb1);
+                if (x1 <= x0) continue;
+                // extend along the track to the min-area length, staying inside the die
+                if (x1 - x0 < need) {
+                    Dbu ext = need - (x1 - x0), el = (ext + 1) / 2, er = ext - el;
+                    x0 -= el; x1 += er;
+                    if (x0 < fp.die.x0) { x1 += fp.die.x0 - x0; x0 = fp.die.x0; }
+                    if (x1 > fp.die.x1) { x0 -= x1 - fp.die.x1; x1 = fp.die.x1; }
+                    if (x0 < fp.die.x0 || x1 - x0 < need) continue;
+                }
+                Rect stitch{x0, y - hw, x1, y + hw};
+                // DEF extends each wire end by half the width: clear the drawn rectangle
+                Rect drawn{x0 - hw, y - hw, x1 + hw, y + hw};
+                // clearance to every other M1 shape near the band, and to committed stitches
+                bool ok = true;
+                for (const auto& [r, owner] : rowShapes(rowY)) {
+                    if (owner.first == cia && owner.second == ka) continue;
+                    if (owner.first == cib && owner.second == kb) continue;
+                    if (r.y1 < y - hw - sp || r.y0 > y + hw + sp) continue;
+                    if (rectDist(drawn, r) < static_cast<double>(sp)) { ok = false; break; }
+                }
+                if (ok) for (const Rect& r : committed) {
+                    if (rectDist(drawn, r) < static_cast<double>(sp)) { ok = false; break; }
+                }
+                if (!ok) continue;
+                stitches.push_back({static_cast<int>(n), x0, x1, y, cia, ka, cib, kb});
+                stitched.insert(static_cast<int>(n));
+                committed.push_back(drawn);
+                // Upper-layer nodes over the stitch belong to this net's metal: block them,
+                // except nodes reserved as other nets' pin access and the M2 node above any
+                // on-grid M1 access point (blocking that would strand its via-up; the pin
+                // reservation already keeps everyone else out of the reserved nodes).
+                {
+                    Node plane0 = static_cast<Node>(static_cast<size_t>(G.nx) * G.ny);
+                    for (int l = 1; l < G.nl; ++l) {
+                        int gl = l;
+                        nodesNear(l, drawn, [&](Node nn) {
+                            if (pin_owner[nn] >= 0) return;
+                            if (gl == 1 && access_kind.count(nn - plane0) > 0) return;
+                            blocked[nn] = 1;
+                        });
+                    }
+                }
+                break;   // one stitch per net
+            }
+        }
+    }
+
     std::vector<RNet> nets;
     for (size_t n = 2; n < pins_of.size(); ++n) {
+        if (stitched.count(static_cast<int>(n))) continue;   // R1: joined on Metal1, no A* needed
         if (pins_of[n].size() < 2) {
             // A net may have too few accessible terminals precisely because it is open.
             if (pins_of[n].size() + missing_pins[n] >= 2) ++res.unrouted;
@@ -822,6 +1003,10 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     auto t1 = std::chrono::steady_clock::now();
     std::vector<int> occ(N, 0), who(N, -1), pocc(N, 0), pwho(N, -1);
     std::vector<float> hist(N, 0);
+    // R2: M2 nodes certified as cross-pad vias (kNodeCrossVia). Sticky across iterations;
+    // a stale entry on a non-pad node is ignored by the kind lookup in conflicts().
+    std::vector<char> xkind(N, 0);
+    const bool use_r2 = opt.m2_cross && m2_vertical && (have_via1x || have_via2x);
     const int ggx = std::max(1, gr.gx), ggy = std::max(1, gr.gy);
     const size_t plane = static_cast<size_t>(G.nx) * G.ny;
     const uint32_t plane32 = static_cast<uint32_t>(plane);
@@ -916,6 +1101,10 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
             if (G.hor[l]) {
                 if (i > 0 && occ[n - 1] > 0 && who[n - 1] != net) conflict += 1;
                 if (i + 1 < G.nx && occ[n + 1] > 0 && who[n + 1] != net) conflict += 1;
+            } else if (use_r2 && l == m2l) {
+                // R2: certified cross-pad pairs coexist; only uncertified adjacency pushes apart
+                if (j > 0 && occ[n - G.nx] > 0 && who[n - G.nx] != net) conflict += (xkind[n] || xkind[n - G.nx]) ? 0 : 1;
+                if (j + 1 < G.ny && occ[n + G.nx] > 0 && who[n + G.nx] != net) conflict += (xkind[n] || xkind[n + G.nx]) ? 0 : 1;
             } else {
                 if (j > 0 && occ[n - G.nx] > 0 && who[n - G.nx] != net) conflict += 1;
                 if (j + 1 < G.ny && occ[n + G.nx] > 0 && who[n + G.nx] != net) conflict += 1;
@@ -1216,6 +1405,72 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         }
         if (l == 1 && have_via1v) pad_half[l] = std::max(pad_half[l], (G.hor[l] ? via1v.top.width() : via1v.top.height()) / 2);
     }
+    // R2: cross-pad half extents on M2 (along the track; the across extent never binds same-track gaps)
+    Dbu x_half_along = 0;
+    if (have_via1x) x_half_along = std::max(x_half_along, via1x.top.height() / 2);
+    if (have_via2x) x_half_along = std::max(x_half_along, via2x.bottom.height() / 2);
+    // M2 node kind for the Lean tables: cross (certified here), along-via (pad), wire, empty
+    auto m2kind = [&](Node n) {
+        if (xkind[n] && pad[n]) return (int)LR::kNodeCrossVia;
+        if (pad[n]) return (int)LR::kNodeAlongVia;
+        if (occ[n] > 0) return (int)LR::kNodeWire;
+        return (int)LR::kNodeEmpty;
+    };
+    // same-track pair: Lean table AND actual pad geometry (cross halves for certified vias)
+    auto m2pairOk = [&](Node a, Node b) {
+        int ka = m2kind(a), kb = m2kind(b);
+        if (!LR::kM2SameTrackOk[ka][kb]) return false;
+        Dbu ha = ka == LR::kNodeCrossVia ? x_half_along : ka == LR::kNodeAlongVia ? pad_half[m2l] : wire_half[m2l];
+        Dbu hb = kb == LR::kNodeCrossVia ? x_half_along : kb == LR::kNodeAlongVia ? pad_half[m2l] : wire_half[m2l];
+        int ja = G.J(a), jb = G.J(b);
+        Dbu step = G.ys[std::max(ja, jb)] - G.ys[std::min(ja, jb)];
+        return step - ha - hb >= exact_space[m2l];
+    };
+    // adjacent tracks at the same y: two cross pads may not sit side by side
+    auto m2adjOk = [&](Node a, Node b) { return LR::kM2AdjTrackOk[m2kind(a)][m2kind(b)]; };
+    // an M2 via pad whose layer transition has a cross variant (and is not a vertical-pad Via1)
+    auto m2flippable = [&](Node n, int id) {
+        if (!use_r2 || !pad[n] || G.Lr(n) != m2l) return false;
+        bool down = who[n - plane32] == id, up = who[n + plane32] == id;
+        if (!down && !up) return false;   // plain wire, no via to flip
+        if (down) {
+            if (!have_via1x) return false;
+            Node d = n - plane32;
+            auto ak = access_kind.find(d);
+            if (ak != access_kind.end() && ak->second == 1) return false;   // Via1_YY, no cross variant
+            auto og = offgrid.find(n);
+            if (og != offgrid.end() && og->second.kind == 1) return false;
+        }
+        if (up && !have_via2x) return false;
+        return true;
+    };
+    // every M2 neighbour of n (same track both sides, adjacent tracks same y) must stay legal
+    auto m2verify = [&](Node n) {
+        int i = G.I(n), j = G.J(n);
+        Node nb[2];
+        int k = alongNeighbours(n, nb);
+        for (int q = 0; q < k; ++q) {
+            if (who[nb[q]] >= 0 && !m2pairOk(n, nb[q])) return false;
+        }
+        if (i > 0) { Node m = G.id(i - 1, j, m2l); if (who[m] >= 0 && !m2adjOk(n, m)) return false; }
+        if (i + 1 < G.nx) { Node m = G.id(i + 1, j, m2l); if (who[m] >= 0 && !m2adjOk(n, m)) return false; }
+        return true;
+    };
+    // certify a conflicting same-track M2 pair by flipping via(s) to cross pads
+    auto m2certify = [&](Node a, Node b, int ida, int idb) {
+        if (!use_r2 || m2pairOk(a, b)) return true;
+        if (G.Lr(a) != m2l || G.Lr(b) != m2l) return false;
+        for (int mask = 1; mask < 4; ++mask) {
+            bool ok = true;
+            if (mask & 1) { if (!m2flippable(a, ida)) ok = false; else xkind[a] = 1; }
+            if (ok && (mask & 2)) { if (!m2flippable(b, idb)) ok = false; else xkind[b] = 1; }
+            if (ok) ok = m2verify(a) && m2verify(b) && m2pairOk(a, b);
+            if (ok) return true;
+            if (mask & 1) xkind[a] = 0;
+            if (mask & 2) xkind[b] = 0;
+        }
+        return false;
+    };
     std::vector<char> multi(N, 0);
     std::vector<int> pown(nl.netCount() > 0 ? N : 0, -1);
     long shorts = 0;   // nodes used by two nets (metal on metal), counted by the last conflicts() call
@@ -1266,7 +1521,18 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 bool c = multi[n];
                 Node nb[2];
                 int k = alongNeighbours(n, nb);
-                for (int q = 0; q < k; ++q) c |= who[nb[q]] >= 0 && who[nb[q]] != static_cast<int>(id) && !legalPair(n, nb[q]);
+                if (use_r2 && G.Lr(n) == m2l) {
+                    for (int q = 0; q < k; ++q) {
+                        Node m = nb[q];
+                        if (who[m] < 0 || who[m] == static_cast<int>(id)) continue;
+                        if (!m2pairOk(n, m) && !m2certify(n, m, static_cast<int>(id), who[m])) c = true;
+                    }
+                    int i = G.I(n), j = G.J(n);
+                    if (i > 0) { Node m = G.id(i - 1, j, m2l); if (who[m] >= 0 && who[m] != static_cast<int>(id) && !m2adjOk(n, m)) c = true; }
+                    if (i + 1 < G.nx) { Node m = G.id(i + 1, j, m2l); if (who[m] >= 0 && who[m] != static_cast<int>(id) && !m2adjOk(n, m)) c = true; }
+                } else {
+                    for (int q = 0; q < k; ++q) c |= who[nb[q]] >= 0 && who[nb[q]] != static_cast<int>(id) && !legalPair(n, nb[q]);
+                }
                 if (c) {
                     count++;
                     hist[n] += bad_net ? 1.0f : 0.0f;
@@ -1339,6 +1605,38 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
 
     // ------------------------------------------------ finishing: gaps, minimum area, output
     auto t2 = std::chrono::steady_clock::now();
+    // R3: cumulative antenna metal area over M1..M4 (segments + patches), in um^2
+    auto metal14area = [&](const DrouteNet& o) {
+        double a = 0;
+        for (const auto& s : o.wires) {
+            const std::string& nm = lef.layers[s.layer].name;
+            if (nm != "Metal1" && nm != "Metal2" && nm != "Metal3" && nm != "Metal4") continue;
+            int g = layerOf(s.layer);
+            double w = g > 0 && g < static_cast<int>(res.wire_width.size()) && res.wire_width[g] > 0
+                       ? lef.toMicrons(res.wire_width[g]) : lef.toMicrons(lef.layers[s.layer].width);
+            a += lef.toMicrons((s.x1 - s.x0) + (s.y1 - s.y0)) * w;
+        }
+        for (const auto& [layer, r] : o.patches) {
+            const std::string& nm = lef.layers[layer].name;
+            if (nm != "Metal1" && nm != "Metal2" && nm != "Metal3" && nm != "Metal4") continue;
+            a += lef.toMicrons(r.x1 - r.x0) * lef.toMicrons(r.y1 - r.y0);
+        }
+        return a;
+    };
+    // R3: every non-driver (sink) pin whose cumulative metal/gate ratio exceeds the
+    // Lean-proved bound counts one violation. Pins without antenna data are skipped.
+    auto antennaCheck = [&](const std::vector<std::pair<int, int>>& idents, double area_um2) {
+        for (const auto& [ci, k] : idents) {
+            if (ci < 0 || k < 0) continue;
+            const FpComponent& c = fp.components[static_cast<size_t>(ci)];
+            const auto& inst = nl.instances[c.instance];
+            if (static_cast<size_t>(k) >= inst.cell->pins.size()) continue;
+            if (inst.cell->pins[static_cast<size_t>(k)].dir == PinDir::OUTPUT) continue;
+            int lp = c.macro->pinIndex(inst.cell->pins[static_cast<size_t>(k)].name);
+            double ga = lp >= 0 ? c.macro->pins[static_cast<size_t>(lp)].antenna_gate_area : 0;
+            if (ga > 0 && area_um2 / ga > LR::kAntennaMaxCumRatio) ++res.antenna_violations;
+        }
+    };
     std::vector<int> mark(N, 0);
     int stamp = 0;
     auto occupyFinish = [&](RNet& net, int id, Node n) {
@@ -1460,7 +1758,13 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 continue;
             }
             int l = std::min(G.Lr(a), G.Lr(b));
-            const std::string& name = l == 0 && access_kind.count(std::min(a, b)) && access_kind[std::min(a, b)] == 1 ? via1v.name : via[l].name;
+            // R2: a certified M2 via is emitted with its cross-pad variant
+            Node m2node = G.Lr(a) == m2l ? a : G.Lr(b) == m2l ? b : kNone;
+            std::string name;
+            if (m2node != kNone && use_r2 && xkind[m2node] && ((l == 0 && have_via1x) || (l == m2l && have_via2x)))
+                name = l == 0 ? via1x.name : via2x.name;
+            else if (l == 0 && access_kind.count(std::min(a, b)) && access_kind[std::min(a, b)] == 1) name = via1v.name;
+            else name = via[l].name;
             out.vias.push_back({name, G.lef[l], G.xs[G.I(a)], G.ys[G.J(a)]});
         }
         // macro escapes: the Metal2 stub, the Via2 and the Metal3 patch to the terminal
@@ -1486,7 +1790,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 if (it == offgrid.end() || mark[t] != stamp) continue;
                 Dbu x = G.xs[G.I(t)], y = G.ys[G.J(t)];
                 const OffGrid& o = it->second;
-                const ViaPick& vp = o.kind ? via1v : via[0];
+                const ViaPick& vp = (use_r2 && have_via1x && !o.kind && xkind[t]) ? via1x : o.kind ? via1v : via[0];
                 out.vias.push_back({vp.name, G.lef[0], o.x, o.y});
                 // Metal2 patch over the via's pad and the node (pad-sized there too): no notch
                 Rect a{o.x + vp.top.x0, o.y + vp.top.y0, o.x + vp.top.x1, o.y + vp.top.y1};
@@ -1541,7 +1845,11 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 int lb = -1;
                 for (int l = 0; l < G.nl; ++l) if (G.lef[l] == v.bottom) lb = l;
                 if (lb < 0) continue;
-                const ViaPick& vp = v.name == via1v.name ? via1v : via[lb];
+                const ViaPick* vpp = &via[lb];
+                if (v.name == via1v.name) vpp = &via1v;
+                else if (have_via1x && v.name == via1x.name) vpp = &via1x;
+                else if (have_via2x && v.name == via2x.name) vpp = &via2x;
+                const ViaPick& vp = *vpp;
                 if (lb >= 1) addPad(lb, v.x, v.y, vp.bottom);
                 if (lb + 1 < G.nl) addPad(lb + 1, v.x, v.y, vp.top);
             }
@@ -1550,6 +1858,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
                 const LefLayer& L = lef.layers[G.lef[l]];
                 Rect reach = list[0].second;   // the piece reaching furthest along the track so far
+                size_t first_bridge = out.patches.size();
                 for (size_t q = 0; q + 1 < list.size(); ++q) {
                     const Rect& cur = list[q].second;
                     if ((G.hor[l] ? cur.x1 : cur.y1) > (G.hor[l] ? reach.x1 : reach.y1)) reach = cur;
@@ -1572,6 +1881,45 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                     }
                     Rect patch = G.hor[l] ? Rect{from, cross0, b.x0, cross1} : Rect{cross0, from, cross1, b.y0};
                     out.patches.push_back({G.lef[l], patch});
+                }
+                // Bridge repair: a wide bridge (e.g. under an R2 cross pad) below narrower
+                // same-net metal can leave a sub-spacing notch facing the next piece on its
+                // track. Extend the bridge to touch that piece when nothing else is near.
+                for (size_t pi = first_bridge; pi < out.patches.size(); ++pi) {
+                    Rect& P = out.patches[pi].second;
+                    Dbu a0 = G.hor[l] ? P.x0 : P.y0, a1 = G.hor[l] ? P.x1 : P.y1;
+                    for (int end = 0; end < 2; ++end) {
+                        Dbu face = -1;
+                        for (const auto& [pos, r] : list) {
+                            bool over = G.hor[l] ? (r.y0 < P.y1 && P.y0 < r.y1) : (r.x0 < P.x1 && P.x0 < r.x1);
+                            if (!over) continue;
+                            Dbu qa0 = G.hor[l] ? r.x0 : r.y0, qa1 = G.hor[l] ? r.x1 : r.y1;
+                            if (end) { if (qa0 > a1 && (face < 0 || qa0 < face)) face = qa0; }
+                            else { if (qa1 < a0 && (face < 0 || qa1 > face)) face = qa1; }
+                        }
+                        if (face < 0) continue;
+                        Dbu gap = end ? face - a1 : a0 - face;
+                        if (gap <= 0 || gap >= L.spacing) continue;
+                        // clearance: the sliver plus a spacing ring must hold no other metal
+                        Rect E = G.hor[l] ? Rect{a1, P.y0, face, P.y1} : Rect{P.x0, a1, P.x1, face};
+                        if (!end) E = G.hor[l] ? Rect{face, P.y0, a0, P.y1} : Rect{P.x0, face, P.x1, a0};
+                        int i0, i1, j0, j1;
+                        Grid::range(G.xs, E.x0 - L.spacing + 1, E.x1 + L.spacing - 1, i0, i1);
+                        Grid::range(G.ys, E.y0 - L.spacing + 1, E.y1 + L.spacing - 1, j0, j1);
+                        bool clear = true;
+                        for (int j = j0; j <= j1 && clear; ++j)
+                            for (int i = i0; i <= i1; ++i) {
+                                Node m = G.id(i, j, l);
+                                if (m == kNone) continue;
+                                if (who[m] >= 0 && who[m] != static_cast<int>(id)) { clear = false; break; }
+                                if (pin_owner[m] >= 0 && pin_owner[m] != static_cast<int>(id)) { clear = false; break; }
+                                if (blocked[m] && pin_owner[m] < 0) { clear = false; break; }
+                            }
+                        if (!clear) continue;
+                        if (G.hor[l]) { if (end) P.x1 = face; else P.x0 = face; }
+                        else { if (end) P.y1 = face; else P.y0 = face; }
+                        if (end) a1 = face; else a0 = face;
+                    }
                 }
             }
         }
@@ -1609,8 +1957,28 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         if (trace && (!connected || missing_pins[net.netlist_net] || !net.ok))
             fprintf(stderr, "dr bad net %s: %zu pins, routed=%d connected=%d missing_pin=%d\n", nl.net_names[net.netlist_net].c_str(), net.pins.size(), net.ok,
                     connected, missing_pins[net.netlist_net]);
+        {   // R3: cumulative antenna check on this net's M1..M4 metal
+            std::vector<std::pair<int, int>> idents;
+            for (const Pin& p : net.pins) idents.push_back({p.comp, p.cell_pin});
+            antennaCheck(idents, metal14area(out));
+        }
         res.nets.push_back(std::move(out));
     }
+    // R1 stitches become zero-via Metal1 nets in the result
+    for (const Stitch& st : stitches) {
+        DrouteNet out;
+        out.netlist_net = st.net;
+        out.wires.push_back({G.lef[0], st.x0, st.y, st.x1, st.y});
+        res.wirelength_um += static_cast<double>(st.x1 - st.x0) / lef.dbu;
+        antennaCheck({{st.comp_a, st.pin_a}, {st.comp_b, st.pin_b}}, metal14area(out));
+        res.nets.push_back(std::move(out));
+    }
+    if (!stitches.empty() || r1_candidates)
+        res.notes.push_back(std::to_string(stitches.size()) + " of " + std::to_string(r1_candidates) +
+                            " 2-pin same-row nets M1-stitched (R1, zero vias)");
+    if (res.antenna_violations)
+        res.notes.push_back(std::to_string(res.antenna_violations) + " sink antenna violations (metal/gate over " +
+                            std::to_string(static_cast<long>(LR::kAntennaMaxCumRatio)) + ")");
     res.conflicts = conflicts(nullptr);
     res.shorts = shorts;
     if (trace) {

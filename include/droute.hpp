@@ -28,6 +28,8 @@ struct DrouteOptions {
     double other_layer = 1.0;       // inside a guide but not on the layer global routing chose (higher values added vias on mul16)
     double astar_weight = 1.2;      // A* estimate weight: 1.2 halves the search for 0.2% more wire (mac32)
     int threads = 1;                // worker threads for spatial-wave parallel routing (portable std::thread)
+    bool m1_stitch = true;          // R1: Metal1 row-local stitching pre-pass (Lean table kM1Stitch*)
+    bool m2_cross = true;           // R2: M2 cross-pad coloring (Lean tables kM2SameTrackOk/kM2AdjTrackOk)
 };
 
 struct DrouteSegment {
@@ -55,6 +57,7 @@ struct DrouteResult {
     int iterations = 0;
     long conflicts = 0;             // nodes shared, or adjacent on a track, by different nets
     long shorts = 0;                // of those: nodes used by two nets (metal touching, which DRC cannot see)
+    long antenna_violations = 0;    // R3: sinks whose cumulative metal/gate ratio exceeds kAntennaMaxCumRatio
     int unrouted = 0;               // nets with a pin that could not be reached
     int pins_without_access = 0;
     int min_area_fixes = 0, min_area_left = 0;

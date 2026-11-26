@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <cctype>
@@ -30,6 +31,8 @@ int usage() {
               << "  -tt-template DEF use an IHP Tiny Tapeout digital tile interface and Metal4 power stripes\n"
               << "  -margin UM       die edge to core distance (default 10)\n"
               << "  -halo UM         free space around each macro (default 10)\n"
+              << "  -macro-place INST X Y [ORIENT]  fix a macro at (X, Y) um with orientation N|S|FN|FS (repeatable)\n"
+              << "  -macro-file FILE load fixed macro placements from a text list or LibreLane config.json\n"
               << "  -tracks FILE     tracks.info (default: LibreLane's for sg13cmos5l)\n"
               << "  -strap-pitch UM  vertical Metal4 power strap pitch (default 75)\n"
               << "  -top-pitch UM    horizontal TopMetal1 power strap pitch (default 75)\n"
@@ -39,6 +42,8 @@ int usage() {
               << "  -no-detailed     skip detailed placement\n"
               << "  -no-route        no global routing\n"
               << "  -droute          detailed routing too (wires and vias go into the DEF)\n"
+            << "  -no-m1-stitch    disable the R1 Metal1 row-local stitching pre-pass\n"
+            << "  -no-m2-cross     disable the R2 M2 cross-pad coloring\n"
               << "  -spef FILE       extract post-route RC parasitics as IEEE 1481 SPEF (requires -droute)\n"
               << "  -j N             worker threads for detailed routing (default 1; portable std::thread)\n"
               << "  -guide FILE      write the global route guides (OpenROAD format)\n"
@@ -64,6 +69,164 @@ double ms(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::ti
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
+bool parseOrient(const std::string& s, Orient& out) {
+    if (s == "N") { out = Orient::N; return true; }
+    if (s == "S") { out = Orient::S; return true; }
+    if (s == "FN") { out = Orient::FN; return true; }
+    if (s == "FS") { out = Orient::FS; return true; }
+    return false;
+}
+
+// Reads fixed macro placements from either:
+//   - plain text lines: INST X Y [ORIENT]  (# comments ignored)
+//   - LibreLane/OpenLane config.json ("MACROS": { ... "instances": { INST: { "location": [X, Y], "orientation": "N" } } })
+std::vector<MacroPlacement> readMacroFile(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("cannot open macro placement file " + path);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string text = ss.str();
+    size_t first = text.find_first_not_of(" \t\r\n");
+    std::vector<MacroPlacement> out;
+    if (first == std::string::npos) return out;
+    if (text[first] != '{') {
+        std::istringstream lines(text);
+        std::string line;
+        int lineno = 0;
+        while (std::getline(lines, line)) {
+            ++lineno;
+            size_t hash = line.find('#');
+            if (hash != std::string::npos) line.resize(hash);
+            std::istringstream ls(line);
+            MacroPlacement mp;
+            std::string orient;
+            if (!(ls >> mp.instance)) continue;
+            if (!(ls >> mp.x >> mp.y)) throw std::runtime_error(path + ":" + std::to_string(lineno) + ": expected INST X Y [ORIENT]");
+            if (ls >> orient) {
+                if (!parseOrient(orient, mp.orient))
+                    throw std::runtime_error(path + ":" + std::to_string(lineno) + ": invalid orientation " + orient);
+            }
+            out.push_back(std::move(mp));
+        }
+        return out;
+    }
+    // Minimal JSON reader for MACROS.*.instances.*.location/orientation
+    size_t p = first;
+    auto ws = [&]() { while (p < text.size() && std::isspace(static_cast<unsigned char>(text[p]))) ++p; };
+    auto expect = [&](char c) {
+        ws();
+        if (p >= text.size() || text[p] != c) throw std::runtime_error(path + ": expected '" + std::string(1, c) + "' in JSON");
+        ++p;
+    };
+    auto readString = [&]() {
+        expect('"');
+        std::string s;
+        while (p < text.size() && text[p] != '"') {
+            if (text[p] == '\\' && p + 1 < text.size()) { ++p; s.push_back(text[p++]); }
+            else s.push_back(text[p++]);
+        }
+        expect('"');
+        return s;
+    };
+    auto readNumber = [&]() {
+        ws();
+        size_t start = p;
+        if (p < text.size() && (text[p] == '-' || text[p] == '+')) ++p;
+        while (p < text.size() && (std::isdigit(static_cast<unsigned char>(text[p])) || text[p] == '.' || text[p] == 'e' || text[p] == 'E' || text[p] == '+' || text[p] == '-')) ++p;
+        if (p == start) throw std::runtime_error(path + ": expected number in JSON");
+        return std::stod(text.substr(start, p - start));
+    };
+    std::function<void()> skipValue = [&]() {
+        ws();
+        if (p >= text.size()) throw std::runtime_error(path + ": unexpected end of JSON");
+        if (text[p] == '"') { readString(); return; }
+        if (text[p] == '{') {
+            ++p; ws();
+            if (p < text.size() && text[p] == '}') { ++p; return; }
+            for (;;) {
+                readString(); expect(':'); skipValue(); ws();
+                if (p < text.size() && text[p] == ',') { ++p; continue; }
+                expect('}'); return;
+            }
+        }
+        if (text[p] == '[') {
+            ++p; ws();
+            if (p < text.size() && text[p] == ']') { ++p; return; }
+            for (;;) {
+                skipValue(); ws();
+                if (p < text.size() && text[p] == ',') { ++p; continue; }
+                expect(']'); return;
+            }
+        }
+        while (p < text.size() && text[p] != ',' && text[p] != '}' && text[p] != ']' && !std::isspace(static_cast<unsigned char>(text[p]))) ++p;
+    };
+    auto readInstance = [&](const std::string& inst_name) {
+        MacroPlacement mp;
+        mp.instance = inst_name;
+        bool has_loc = false;
+        expect('{'); ws();
+        if (p < text.size() && text[p] == '}') { ++p; return; }
+        for (;;) {
+            std::string k = readString(); expect(':'); ws();
+            if (k == "location") {
+                expect('[');
+                mp.x = readNumber(); expect(',');
+                mp.y = readNumber(); expect(']');
+                has_loc = true;
+            } else if (k == "orientation") {
+                std::string o = readString();
+                if (!parseOrient(o, mp.orient)) throw std::runtime_error(path + ": invalid orientation " + o);
+            } else skipValue();
+            ws();
+            if (p < text.size() && text[p] == ',') { ++p; continue; }
+            expect('}'); break;
+        }
+        if (has_loc) out.push_back(std::move(mp));
+    };
+    auto readMacroEntry = [&]() {
+        expect('{'); ws();
+        if (p < text.size() && text[p] == '}') { ++p; return; }
+        for (;;) {
+            std::string k = readString(); expect(':'); ws();
+            if (k == "instances") {
+                expect('{'); ws();
+                if (p < text.size() && text[p] == '}') { ++p; }
+                else for (;;) {
+                    std::string inst = readString(); expect(':');
+                    readInstance(inst);
+                    ws();
+                    if (p < text.size() && text[p] == ',') { ++p; continue; }
+                    expect('}'); break;
+                }
+            } else skipValue();
+            ws();
+            if (p < text.size() && text[p] == ',') { ++p; continue; }
+            expect('}'); break;
+        }
+    };
+    expect('{'); ws();
+    if (p < text.size() && text[p] != '}') {
+        for (;;) {
+            std::string k = readString(); expect(':'); ws();
+            if (k == "MACROS") {
+                expect('{'); ws();
+                if (p < text.size() && text[p] == '}') { ++p; }
+                else for (;;) {
+                    readString(); expect(':');
+                    readMacroEntry();
+                    ws();
+                    if (p < text.size() && text[p] == ',') { ++p; continue; }
+                    expect('}'); break;
+                }
+            } else skipValue();
+            ws();
+            if (p < text.size() && text[p] == ',') { ++p; continue; }
+            expect('}'); break;
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -71,6 +234,7 @@ int main(int argc, char* argv[]) {
     std::string netlist_path, out_path, spef_path;
     FloorplanOptions opt;
     bool quiet = false, place = true, route = true, droute = false;
+    bool m1_stitch = true, m2_cross = true;
     int threads = 1;
     PlaceOptions popt;
     GrouteOptions gopt;
@@ -88,7 +252,17 @@ int main(int argc, char* argv[]) {
                 opt.die_height = std::stod(argv[++i]);
             } else if (a == "-margin" && v) opt.core_margin = std::stod(argv[++i]);
             else if (a == "-halo" && v) opt.macro_halo = std::stod(argv[++i]);
-            else if (a == "-tt-template" && v) opt.tt_template = argv[++i];
+            else if (a == "-macro-place" && i + 3 < argc) {
+                MacroPlacement mp;
+                mp.instance = argv[++i];
+                mp.x = std::stod(argv[++i]);
+                mp.y = std::stod(argv[++i]);
+                Orient o = Orient::N;
+                if (i + 1 < argc && parseOrient(argv[i + 1], o)) { mp.orient = o; ++i; }
+                opt.macro_placements.push_back(std::move(mp));
+            } else if (a == "-macro-file" && v) {
+                for (auto& mp : readMacroFile(argv[++i])) opt.macro_placements.push_back(std::move(mp));
+            } else if (a == "-tt-template" && v) opt.tt_template = argv[++i];
             else if (a == "-tracks" && v) opt.tracks_file = argv[++i];
             else if (a == "-strap-pitch" && v) opt.strap_pitch = std::stod(argv[++i]);
             else if (a == "-top-pitch" && v) opt.top_pitch = std::stod(argv[++i]);
@@ -98,6 +272,8 @@ int main(int argc, char* argv[]) {
             else if (a == "-no-detailed") popt.detailed = false;
             else if (a == "-no-route") route = false;
             else if (a == "-droute") droute = true;
+            else if (a == "-no-m1-stitch") m1_stitch = false;
+            else if (a == "-no-m2-cross") m2_cross = false;
             else if (a == "-spef" && v) spef_path = argv[++i];
             else if (a == "-j" && v) threads = std::max(1, std::stoi(argv[++i]));
             else if (a == "-guide" && v) guide_path = argv[++i];
@@ -182,6 +358,8 @@ int main(int argc, char* argv[]) {
         if (detailed) {
             DrouteOptions dopt;
             dopt.threads = threads;
+            dopt.m1_stitch = m1_stitch;
+            dopt.m2_cross = m2_cross;
             if (const char* w = std::getenv("FASTPNR_ASTAR_WEIGHT")) dopt.astar_weight = std::atof(w);
             if (const char* v = std::getenv("FASTPNR_VIA_COST")) dopt.via_cost = std::atof(v);
             if (const char* v = std::getenv("FASTPNR_OTHER_LAYER")) dopt.other_layer = std::atof(v);
@@ -255,6 +433,9 @@ int main(int argc, char* argv[]) {
                           << std::setprecision(1) << "            time " << ms(t3c, t3d) << " ms (setup " << dr.ms_setup << ", route " << dr.ms_route << ", finish "
                           << dr.ms_finish << ")\n";
                 if (dr.conflicts) std::cout << "Note        " << dr.shorts << " of the " << dr.conflicts << " conflicts are shorts (two nets on one node; DRC cannot see them)\n";
+                if (dr.antenna_violations) std::cout << "Antenna     " << dr.antenna_violations << " sink violations of the cumulative metal/gate ratio\n";
+                if (!m1_stitch || !m2_cross)
+                    std::cout << "Note        constructive rules off:" << (!m1_stitch ? " R1 M1-stitch" : "") << (!m2_cross ? " R2 M2-cross" : "") << "\n";
                 for (const auto& n : dr.notes) std::cout << "Note        " << n << "\n";
             }
             std::cout << std::setprecision(1) << "Time        " << ms(t0, t4) << " ms (LEF " << ms(t0, t1) << ", netlist " << ms(t1, t2) << ", floorplan "
