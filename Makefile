@@ -13,7 +13,7 @@ STA_CHECK = tests/sta_bruteforce
 SAT_CHECK = tests/sat_fuzz
 SPEF_CHECK = tests/spef_regression
 
-.PHONY: all test clean
+.PHONY: all test clean formal
 
 all: $(TARGET) $(LSTA) $(PNR)
 
@@ -41,6 +41,12 @@ $(SPEF_CHECK): $(SPEF_CHECK).cpp $(LIB_SRC) $(HDR)
 
 test: $(TARGET) $(LSTA) $(PNR) $(STA_CHECK) $(SAT_CHECK) $(SPEF_CHECK)
 	bash tests/run_tests.sh ./$(TARGET)
+
+# Lean 4 rule-compiler: builds formal/ and regenerates include/generated_pdk_rules.hpp.
+# Default `make` stays pure C++17 with zero Lean build dependency.
+formal:
+	cd formal && lake build
+	cd formal && lake exe export-rules ../include/generated_pdk_rules.hpp
 
 clean:
 	rm -f $(TARGET) $(LSTA) $(PNR) $(STA_CHECK) $(SAT_CHECK) $(SPEF_CHECK)

@@ -1,0 +1,10 @@
+name = "fast_rules"
+version = "0.1.0"
+defaultTargets = ["FastRules", "export-rules"]
+
+[[lean_lib]]
+name = "FastRules"
+
+[[lean_exe]]
+name = "export-rules"
+root = "Main"
