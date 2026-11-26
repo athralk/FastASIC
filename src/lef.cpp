@@ -137,6 +137,33 @@ private:
         if (t != name) error("expected END " + name + ", got END " + t);
     }
     Dbu dbu(double v) const { return lef.toDbu(v); }
+    // Sums ANTENNAGATEAREA / ANTENNADIFFAREA values, skipping optional "LAYER <name>" prefixes:
+    //   "1.5 ;" -> 1.5,  "LAYER Metal1 2.0 ;" -> 2.0,
+    //   "LAYER M1 1.0 LAYER M2 2.0 ;" -> 3.0. Non-numeric tokens are ignored.
+    double antennaValues(const std::vector<std::string>& st) const {
+        double sum = 0;
+        for (size_t i = 0; i < st.size();) {
+            if (upper(st[i]) == "LAYER") {
+                // LAYER <layerName> <value>
+                if (i + 2 < st.size()) {
+                    try {
+                        sum += std::stod(st[i + 2]);
+                    } catch (const std::logic_error&) {
+                    }
+                    i += 3;
+                } else {
+                    ++i;
+                }
+            } else {
+                try {
+                    sum += std::stod(st[i]);
+                } catch (const std::logic_error&) {
+                }
+                ++i;
+            }
+        }
+        return sum;
+    }
     double num(const std::vector<std::string>& st, size_t k) const {
         if (k >= st.size()) throw std::runtime_error(src + ": statement too short");
         return std::stod(st[k]);
@@ -182,11 +209,11 @@ private:
             } else if (k == "WIDTH" && !st.empty()) {
                 L.width = dbu(num(st, 0));
             } else if (k == "SPACING" && !st.empty()) {
-                // Plain "SPACING s ;" is the minimum; qualified forms (ADJACENTCUTS, ENDOFLINE, ...) are
-                // stricter special cases kept for the detailed router later
+                // Plain "SPACING s ;" is the minimum; record ADJACENTCUTS spacing for via arrays
                 Dbu s = dbu(num(st, 0));
                 if (st.size() == 1 && (L.spacing == 0 || s < L.spacing)) L.spacing = s;
                 else if (L.spacing == 0) L.spacing = s;
+                if (st.size() >= 2 && upper(st[1]) == "ADJACENTCUTS") L.adj_cut_spacing = std::max(L.adj_cut_spacing, s);
             } else if (k == "SPACINGTABLE") {
                 // SPACINGTABLE PARALLELRUNLENGTH p0 p1 ... WIDTH w0 s00 s01 ... WIDTH w1 ...
                 size_t i = 0;
@@ -334,6 +361,11 @@ private:
                 std::string u = upper(st[0]);
                 p.use = u == "POWER" ? PinUse::POWER : u == "GROUND" ? PinUse::GROUND : u == "CLOCK" ? PinUse::CLOCK
                       : u == "ANALOG" ? PinUse::ANALOG : u == "SIGNAL" ? PinUse::SIGNAL : PinUse::OTHER;
+            } else if (k == "ANTENNAGATEAREA" && !st.empty()) {
+                // Optional LAYER suffix per LEF spec; sum across layers/statements.
+                p.antenna_gate_area += antennaValues(st);
+            } else if (k == "ANTENNADIFFAREA" && !st.empty()) {
+                p.antenna_diff_area += antennaValues(st);
             }
         }
         m.pins.push_back(p);

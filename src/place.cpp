@@ -8,6 +8,7 @@
 //    each overfilled region by capacity).
 // The anchors get stronger every iteration until the two bounds agree.
 #include "../include/place.hpp"
+#include "../include/generated_pdk_rules.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -61,9 +62,20 @@ struct Model {
     std::vector<double> w, h;       // cell size
     std::vector<double> x, y;       // cell centre
     std::vector<char> flip;         // FS row: pin y offsets mirrored
+    std::vector<char> flip_x;       // horizontal mirror: pin x offsets mirrored (FN/S write-back)
     std::vector<std::vector<Pin>> nets;
     std::vector<std::vector<int>> cell_nets;
-    double pinX(const Pin& p) const { return p.cell < 0 ? p.px : x[p.cell] - w[p.cell] / 2 + p.px; }
+    // A cell may mirror only when its width is a whole number of mirror sites and its height
+    // is exactly one row: Lean-proved mirror_preserves_grid (all IHP sg13cmos5l stdcells qualify).
+    bool canMirror(int c) const {
+        Dbu wi = static_cast<Dbu>(std::llround(w[c])), hi = static_cast<Dbu>(std::llround(h[c]));
+        return hi == fastasic::lean_rules::kRowHeightDbu && wi % fastasic::lean_rules::kMirrorSiteWidthDbu == 0;
+    }
+    double pinX(const Pin& p) const {
+        if (p.cell < 0) return p.px;
+        double ox = flip_x[p.cell] ? w[p.cell] - p.px : p.px;
+        return x[p.cell] - w[p.cell] / 2 + ox;
+    }
     double pinY(const Pin& p) const {
         if (p.cell < 0) return p.py;
         double oy = flip[p.cell] ? h[p.cell] - p.py : p.py;
@@ -102,6 +114,7 @@ Model buildModel(const Floorplan& fp, const CellNetlist& nl, PinOffsets& offsets
     m.x.assign(n, 0);
     m.y.assign(n, 0);
     m.flip.assign(n, 0);
+    m.flip_x.assign(n, 0);
     m.cell_nets.resize(n);
     std::vector<std::vector<Pin>> by_net(nl.netCount());
     for (size_t i = 0; i < fp.components.size(); ++i) {
@@ -875,6 +888,21 @@ PlaceResult placeDesign(Floorplan& fp, const CellNetlist& nl, const Lef& lef, co
                     for (size_t k = 0; k < s.cells.size(); ++k) { site_x[s.cells[k]] = old_x[k]; applyPos(s.cells[k]); }
                 }
             }
+            // 4. Horizontal mirroring (FN/S): toggle flip_x where it drops wirelength. pinX(),
+            //    the move/swap trials above and the re-spacing targets all read flip_x, so the
+            //    mirror state combines cleanly with them; only grid-legal cells may mirror.
+            for (size_t ci = 0; ci < n; ++ci) {
+                int c = static_cast<int>(ci);
+                if (!m.canMirror(c)) continue;
+                netsOf(c, -1);
+                double before = cost();
+                m.flip_x[c] ^= 1;
+                if (cost() < before - 1e-9) {
+                    improved++;
+                } else {
+                    m.flip_x[c] ^= 1;
+                }
+            }
             if (!improved) break;
         }
     }
@@ -886,7 +914,12 @@ PlaceResult placeDesign(Floorplan& fp, const CellNetlist& nl, const Lef& lef, co
         const Segment& s = segs[seg_of[c]];
         comp.x = static_cast<Dbu>(std::llround(s.x0)) + static_cast<Dbu>(site_x[c]) * fp.site->width;
         comp.y = static_cast<Dbu>(std::llround(s.y));
+        // Mirrored cells keep their row but flip horizontally: N -> FN, FS -> S.
         comp.orient = s.orient;
+        if (m.flip_x[c]) {
+            if (s.orient == Orient::N) comp.orient = Orient::FN;
+            else if (s.orient == Orient::FS) comp.orient = Orient::S;
+        }
         comp.placed = true;
     }
     res.hpwl_final = m.hpwl() / lef.dbu;
@@ -912,7 +945,11 @@ std::vector<std::string> checkPlacement(const Floorplan& fp, const CellNetlist& 
         }
         if (!row) { bad.push_back(name + " is not inside a row"); continue; }
         if ((c.x - row->x) % fp.site->width) bad.push_back(name + " is off the site grid");
-        if (c.orient != row->orient) bad.push_back(name + " does not have its row's orientation");
+        // N rows accept N|FN, FS rows accept FS|S (horizontal mirroring preserves the grid).
+        bool orient_ok = c.orient == row->orient;
+        if (row->orient == Orient::N) orient_ok = c.orient == Orient::N || c.orient == Orient::FN;
+        else if (row->orient == Orient::FS) orient_ok = c.orient == Orient::FS || c.orient == Orient::S;
+        if (!orient_ok) bad.push_back(name + " does not have its row's orientation");
         in_row[row].push_back({c.x, c.x + c.macro->width});
     }
     for (auto& [row, cells] : in_row) {

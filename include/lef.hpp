@@ -29,6 +29,7 @@ struct LefLayer {
     Dbu offset_x = 0, offset_y = 0;      // OFFSET x [y]
     Dbu width = 0;                       // minimum (default) width; cut size for cut layers
     Dbu spacing = 0;                     // minimum spacing (first entry of the spacing table)
+    Dbu adj_cut_spacing = 0;             // SPACING s ADJACENTCUTS ... (cut layers)
     double min_area = 0;                 // um^2
     // SPACINGTABLE PARALLELRUNLENGTH: spacing[w][p] for wire width >= widths[w], run length >= prl[p]
     std::vector<Dbu> prl, table_widths;
@@ -66,6 +67,8 @@ struct LefPin {
     PinDir dir = PinDir::INPUT;
     PinUse use = PinUse::SIGNAL;
     std::vector<LefShape> shapes;   // all PORT shapes, relative to the macro's origin
+    double antenna_gate_area = 0;   // um^2, summed over ANTENNAGATEAREA statements/layers
+    double antenna_diff_area = 0;   // um^2, summed over ANTENNADIFFAREA statements/layers
     bool isSupply() const { return use == PinUse::POWER || use == PinUse::GROUND; }
 };
 
