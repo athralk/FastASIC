@@ -48,7 +48,7 @@ This is where the meaning of the Verilog is worked out. Its output is a bit-leve
 
 **Hierarchy** is flattened:
 - each instance is elaborated with its own parameters, and its signals are named `instance.signal`
-- every register's clock and reset is traced back to a top-level input
+- every register's clock and reset is traced back to a top-level input, also through wires (`assign _77 = clk;`, as Hardcaml writes it); a gated or derived clock is still an error
 
 **Memories.** A small memory becomes flip-flops. A large one with one write and one registered read becomes an IHP SRAM macro, when that is smaller (`inferSrams`):
 - 1-port when a SAT proof shows the read and write never happen in the same cycle

@@ -86,7 +86,7 @@ Check whether two designs behave the same:
 ./FastASIC --equiv first.v second.v
 ```
 
-Run `./FastASIC`, `./lsta` or `./fastpnr` with no arguments to see every option.
+Run `./FastASIC`, `./lsta` or `./fastpnr` with no arguments to see every option. **[COMMANDS.md](COMMANDS.md)** explains every command, option, script and environment variable. It also has whole-flow recipes, including one for a Tiny Tapeout tile.
 
 ## Benchmarks
 
@@ -236,4 +236,5 @@ Routing is not timing-driven yet, and there is no metal fill or GDS output: Open
 
 Third-party files and tools:
 - **IHP-Open-PDK** (cell libraries and SRAM macros): Apache License 2.0. FastASIC reads the PDK but does not include it.
+- **Tiny Tapeout tile templates** (`bench/tt/tt_block_1x1_pgvdd.def`, `tt_block_3x4_pgvdd.def` and `tt_block_6x2_pgvdd.def`, copied unchanged from [tt-support-tools](https://github.com/TinyTapeout/tt-support-tools)): Apache License 2.0.
 - **Yosys** (ISC license), **OpenSTA** (GPL-3.0) and **iverilog** (GPL-2.0) are only run as separate programs for comparisons and tests. None of their code is part of FastASIC.

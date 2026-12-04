@@ -1,5 +1,7 @@
 // Detailed router: track grid, pin access, negotiated A* routing inside the global-route guides
 #include "../include/droute.hpp"
+#include "../include/progress.hpp"
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -280,10 +282,14 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         orientRect(c.orient, c.macro->width, c.macro->height, r);
         return Rect{c.x + r.x0, c.y + r.y0, c.x + r.x1, c.y + r.y1};
     };
-    // Macro pins on the first vertical layer at the macro's bottom edge (IHP SRAMs: 0.26 um squares
-    // 0.51 um apart, off the 0.48 um tracks) are reached by an escape instead of the grid
+    // Macro pins on the first vertical layer at the macro's pin edge (IHP SRAMs: 0.26 um squares
+    // 0.51 um apart, off the 0.48 um tracks, on the bottom edge; on the top edge when flipped, FS)
+    // are reached by an escape instead of the grid. N and FN keep the pins at the bottom, FS and S
+    // (turned upside down) put them at the top.
     auto escapeShape = [&](const FpComponent& c, const Rect& r, int l) {
-        return c.macro->cls == MacroClass::BLOCK && c.orient == Orient::N && l == 1 && !G.hor[1] && r.y0 <= c.y + lef.manufacturing_grid;
+        if (c.macro->cls != MacroClass::BLOCK || l != 1 || G.hor[1]) return false;
+        if (c.orient == Orient::N || c.orient == Orient::FN) return r.y0 <= c.y + lef.manufacturing_grid;
+        return r.y1 >= c.y + c.macro->height - lef.manufacturing_grid;
     };
     // Pins block nearby nodes only for other nets: those nodes are reserved for the pin's net
     // (netlist numbering here; remapped to router indices below). Near pins of two nets: blocked.
@@ -511,9 +517,9 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         pin_owner[n] = net;
         return true;
     };
-    // Escapes: a Metal2 stub straight down from the pin, a Via2 on a Metal3 row below the macro, a
-    // Metal3 patch to the nearest node (the terminal). Neighbouring pins take different rows
-    // ("levels"), assigned left to right so that no two nets' Metal3 comes within spacing.
+    // Escapes: a Metal2 stub straight down from the pin (up, on a flipped macro), a Via2 on a Metal3
+    // row below (above) the macro, a Metal3 patch to a node (the terminal). Neighbouring pins take
+    // different rows ("levels"), assigned left to right so that no two nets' Metal3 comes within spacing.
     struct Escape {
         Dbu px, top, yv;            // stub x, stub top (pin centre), via row
         std::vector<Node> extra;    // other Metal3 nodes the patch covers (metal of this net)
@@ -525,7 +531,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         const ViaPick& v2 = via[1];
         const LefLayer& M3 = lef.layers[G.lef[2]];
         const Dbu half = v2.top.width() / 2, s3 = M3.spacing;
-        const Dbu clear = 500;   // first row at least this far below the macro edge
+        const Dbu clear = 500;   // first row at least this far from the macro edge
         const Dbu stub_keep = v2.bottom.width() / 2 + lef.layers[G.lef[1]].width / 2 + space[1];
         for (size_t ci = 0; ci < fp.components.size(); ++ci) {
             const FpComponent& c = fp.components[ci];
@@ -545,24 +551,46 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 }
             }
             std::sort(wants.begin(), wants.end(), [](const Want& a, const Want& b) { return a.px < b.px; });
-            int jtop = static_cast<int>(std::upper_bound(G.ys.begin(), G.ys.end(), c.y - clear) - G.ys.begin()) - 1;
+            const bool up = c.orient == Orient::FS || c.orient == Orient::S;
+            const Dbu edge = up ? c.y + c.macro->height : c.y;
+            int jtop = up ? static_cast<int>(std::lower_bound(G.ys.begin(), G.ys.end(), edge + clear) - G.ys.begin())
+                          : static_cast<int>(std::upper_bound(G.ys.begin(), G.ys.end(), edge - clear) - G.ys.begin()) - 1;
             std::vector<std::vector<std::tuple<Dbu, Dbu, int>>> levels(24);   // (lo, hi, net) per level
             for (const Want& w : wants) {
                 int xi = static_cast<int>(std::lower_bound(G.xs.begin(), G.xs.end(), w.px) - G.xs.begin());
                 if (xi >= G.nx || (xi > 0 && w.px - G.xs[xi - 1] < G.xs[xi] - w.px)) xi--;
-                Dbu xn = G.xs[xi];
-                Dbu lo = std::min(w.px, xn) - half, hi = std::max(w.px, xn) + half;
                 bool done = false;
+                // The terminal needs a way out besides its own Metal3 row, which neighbouring
+                // escapes may close. First pass: the nearest node of the row (up to 12 tracks along)
+                // whose Metal4 node above is free; the patch reaches out to it, e.g. from under a
+                // power strap, or past the macro's Metal4 obstructions next to its edge. Second
+                // pass: the node nearest the stub, whatever is above it.
+                for (int pass = 0; pass < 2 && !done; ++pass)
                 for (int L = 0; L < static_cast<int>(levels.size()) && !done; ++L) {
-                    int j = jtop - L;
-                    if (j < 0) break;
+                    int j = up ? jtop + L : jtop - L;
+                    if (j < 0 || j >= G.ny) break;
+                    int ti = xi;
+                    if (pass == 0 && G.nl > 3) {
+                        ti = -1;
+                        for (int k = 0; k <= 24 && ti < 0; ++k) {
+                            int i = xi + ((k % 2) ? -(k + 1) / 2 : k / 2);
+                            if (i < 0 || i >= G.nx) continue;
+                            Node upn = G.id(i, j, 3), n3 = G.id(i, j, 2);
+                            if (blocked[upn] || (pin_owner[upn] >= 0 && pin_owner[upn] != w.net)) continue;
+                            if ((blocked[n3] && pin_owner[n3] != w.net) || (pin_owner[n3] >= 0 && pin_owner[n3] != w.net)) continue;
+                            ti = i;
+                        }
+                        if (ti < 0) continue;
+                    }
+                    Dbu xn = G.xs[ti];
+                    Dbu lo = std::min(w.px, xn) - half, hi = std::max(w.px, xn) + half;
                     bool clash = false;
                     for (auto& [a, b, n] : levels[L]) clash |= n != w.net && a < hi + s3 && lo - s3 < b;
                     if (clash) continue;
                     // Metal3 nodes the patch covers or comes within spacing of: this net's metal
                     std::vector<Node> covered;
                     bool ok = true;
-                    for (int i = std::max(0, xi - 2); i <= std::min(G.nx - 1, xi + 2); ++i) {
+                    for (int i = std::max(0, std::min(xi, ti) - 2); i <= std::min(G.nx - 1, std::max(xi, ti) + 2); ++i) {
                         Dbu d = std::max<Dbu>(0, std::max(lo - G.xs[i], G.xs[i] - hi));
                         if (d >= half + s3) continue;
                         Node n = G.id(i, j, 2);
@@ -570,7 +598,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                         covered.push_back(n);
                     }
                     if (!ok) continue;
-                    Node term = G.id(xi, j, 2);
+                    Node term = G.id(ti, j, 2);
                     for (Node n : covered) claim(n, w.net);
                     Escape e{w.px, w.top, G.ys[j], {}};
                     for (Node n : covered) if (n != term) e.extra.push_back(n);
@@ -580,7 +608,8 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                     // the stub blocks nearby Metal2 nodes for everyone
                     int i0, i1, j0, j1;
                     Grid::range(G.xs, w.px - stub_keep + 1, w.px + stub_keep - 1, i0, i1);
-                    Grid::range(G.ys, G.ys[j] - half_along[1] - space[1], c.y, j0, j1);
+                    if (up) Grid::range(G.ys, edge, G.ys[j] + half_along[1] + space[1], j0, j1);
+                    else Grid::range(G.ys, G.ys[j] - half_along[1] - space[1], edge, j0, j1);
                     for (int jj = j0; jj <= j1; ++jj) for (int i = i0; i <= i1; ++i) { blocked[G.id(i, jj, 1)] = 1; pin_owner[G.id(i, jj, 1)] = -1; }
                     done = true;
                 }
@@ -799,6 +828,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     std::vector<int> guide_of(nl.netCount(), -1);
     for (size_t k = 0; k < gr.guides.size(); ++k) guide_of[gr.guides[k].first] = static_cast<int>(k);
     res.ms_setup = msSince(t0);
+    progress::log("detailed routing: track grid %d x %d on %d layers ready (%.1f s)", G.nx, G.ny, G.nl - 1, res.ms_setup / 1000);
 
     // ------------------------------------------------ routing
     auto t1 = std::chrono::steady_clock::now();
@@ -850,7 +880,25 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         }
     };
 
-    const int n_threads = std::max(1, opt.threads);
+    // Each worker has its own full-grid workspace (~14 bytes a node): cap the workers so they fit
+    // in FASTPNR_WORKSPACE_MB (default 1536 MB, or half the free memory if less) instead of running
+    // the machine out of memory
+    int n_threads = std::max(1, opt.threads);
+    {
+        const double per_ctx_mb = N * (sizeof(float) + sizeof(Node) + 3 * sizeof(uint16_t)) / 1048576.0;
+        double budget = 1536;
+        // and at most half of the memory free right now (other jobs, such as KLayout, may share the machine)
+        long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page > 0) budget = std::min(budget, 0.5 * static_cast<double>(pages) * page / 1048576.0);
+        if (const char* b = std::getenv("FASTPNR_WORKSPACE_MB")) budget = std::max(1.0, std::atof(b));
+        int fit = std::max(1, static_cast<int>(budget / std::max(per_ctx_mb, 1e-9)));
+        if (fit < n_threads) {
+            res.notes.push_back("detailed routing on " + std::to_string(fit) + " threads, not " + std::to_string(n_threads) + ": each needs " +
+                                std::to_string(static_cast<int>(per_ctx_mb)) + " MB of search workspace (FASTPNR_WORKSPACE_MB raises the " +
+                                std::to_string(static_cast<int>(budget)) + " MB budget)");
+            n_threads = fit;
+        }
+    }
     std::vector<SearchCtx> ctxs;
     auto ensureWorkers = [&](int count) {
         while (static_cast<int>(ctxs.size()) < count) {
@@ -1106,10 +1154,24 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     // whose cost steers the nets routed before them: that is the negotiation. Ripping every net up first
     // lets the first nets take the freed tracks and the later ones collide (the delay ALU then no longer
     // converges).
+    // A pass over many nets can take minutes: a progress line every few seconds while it runs
+    std::string pass_name;
+    size_t pass_done = 0, pass_total = 0;
+    auto pass_tick = std::chrono::steady_clock::now();
+    auto tick = [&](size_t n) {
+        pass_done += n;
+        if (msSince(pass_tick) < 3000 || pass_done >= pass_total) return;
+        pass_tick = std::chrono::steady_clock::now();
+        progress::log("detailed routing: %s, %zu of %zu nets (%.0f%%)", pass_name.c_str(), pass_done, pass_total, 100.0 * pass_done / pass_total);
+    };
     auto routeBatch = [&](const std::vector<int>& batch, int margin, bool ripup) {
+        pass_done = 0;
+        pass_total = batch.size();
+        pass_tick = std::chrono::steady_clock::now();
         auto serial = [&](int id) {
             if (ripup) ripUp(nets[id]);
             routeNet(ctxs[0], id, margin, true);
+            tick(1);
         };
         if (n_threads <= 1 || batch.size() < 4) {
             for (int id : batch) serial(id);
@@ -1172,6 +1234,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
             for (size_t idx = 0; idx < w.size(); ++idx) {
                 if (deferred[idx]) routeNet(ctxs[0], w[idx].id, margin, true);
             }
+            tick(w.size());
         }
         for (int id : serial_only) serial(id);
     };
@@ -1182,6 +1245,8 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         long ha = (nets[a].gx1 - nets[a].gx0) + (nets[a].gy1 - nets[a].gy0), hb = (nets[b].gx1 - nets[b].gx0) + (nets[b].gy1 - nets[b].gy0);
         return ha != hb ? ha < hb : a < b;
     });
+    pass_name = "first pass";
+    progress::log("detailed routing: first pass over %zu nets", nets.size());
     routeBatch(order, 1, false);
 
     // Conflicts: a node used by two nets, or two nets on adjacent nodes of one track
@@ -1265,6 +1330,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         return std::tuple<long, long, long>{s, f, p};
     };
     long best = conflicts(nullptr);
+    progress::log("detailed routing: first pass done, %ld conflicts to negotiate away", best);
     if (trace) {
         auto [ss, sf, sp] = sumStats();
         fprintf(stderr, "dr initial conflicts %ld after %.0f ms (%ld searches, %ld fallbacks, %ld nodes expanded)\n", best, msSince(t1), ss, sf, sp);
@@ -1305,8 +1371,10 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         }
         victim_list.clear();
         for (int id : order) if (bad[id]) victim_list.push_back(id);
+        pass_name = "round " + std::to_string(it);
         routeBatch(victim_list, 1 + it / 4, true);
         long c = conflicts(nullptr);
+        progress::log("detailed routing: round %d/%d, %zu nets rerouted, %ld conflicts left", it, opt.max_iterations, victim_list.size(), c);
         if (trace) {
             auto [ss, sf, sp] = sumStats();
             fprintf(stderr, "dr iter %d victims %zu conflicts %ld at %.0f ms (%ld searches, %ld fallbacks, %ld nodes expanded)\n", it, victim_list.size(), c,
@@ -1320,6 +1388,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     res.ms_route = msSince(t1);
 
     // ------------------------------------------------ finishing: gaps, minimum area, output
+    progress::log("detailed routing: negotiation over, %ld conflicts left; filling gaps and fixing minimum areas", res.conflicts);
     auto t2 = std::chrono::steady_clock::now();
     std::vector<int> mark(N, 0);
     int stamp = 0;
@@ -1451,13 +1520,13 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 auto it = escape_of.find(t);
                 if (it == escape_of.end() || mark[t] != stamp) continue;
                 const Escape& e = it->second;
-                out.wires.push_back({G.lef[1], e.px, e.yv, e.px, e.top});
+                out.wires.push_back({G.lef[1], e.px, std::min(e.yv, e.top), e.px, std::max(e.yv, e.top)});
                 out.vias.push_back({via[1].name, G.lef[1], e.px, e.yv});
                 Dbu x = G.xs[G.I(t)];
                 Rect a{e.px + via[1].top.x0, e.yv + via[1].top.y0, e.px + via[1].top.x1, e.yv + via[1].top.y1};
                 Rect b{x + via[1].top.x0, e.yv + via[1].top.y0, x + via[1].top.x1, e.yv + via[1].top.y1};
                 out.patches.push_back({G.lef[2], {std::min(a.x0, b.x0), a.y0, std::max(a.x1, b.x1), a.y1}});
-                res.wirelength_um += static_cast<double>(e.top - e.yv + std::llabs(e.px - x)) / lef.dbu;
+                res.wirelength_um += static_cast<double>(std::llabs(e.top - e.yv) + std::llabs(e.px - x)) / lef.dbu;
                 break;
             }
         }
@@ -1622,5 +1691,6 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         }
     }
     res.ms_finish = msSince(t2);
+    progress::log("detailed routing: done, %ld conflicts and %d open nets", res.conflicts, res.unrouted);
     return res;
 }

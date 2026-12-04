@@ -1,11 +1,15 @@
 // Floorplan: die/core sizing, rows, tracks, I/O pins, macro placement and the power grid
+#include <cstdlib>
 #include "../include/floorplan.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 const char* orientName(Orient o) {
     switch (o) {
@@ -21,6 +25,115 @@ namespace {
 
 Dbu roundUp(Dbu v, Dbu grid) { return grid <= 0 ? v : ((v + grid - 1) / grid) * grid; }
 Dbu roundDown(Dbu v, Dbu grid) { return grid <= 0 ? v : (v / grid) * grid; }
+
+// ---------------------------------------------------------------- macros on a template tile
+// A Tiny Tapeout tile has all its I/O pins on the top edge. IHP SRAMs have their signal pins on
+// the bottom edge and their supplies on vertical Metal4 columns, so they are never rotated: a
+// macro sits on the bottom edge turned over (FS, or S: also mirrored in x), pins up, or on the top
+// edge upright (N, or FN), pins down, clear of the I/O pins.
+struct TileRules {
+    Rect core;
+    Dbu halo = 0, sw = 1, sh = 1, band = 0;
+    Dbu pins_x0 = 1, pins_x1 = 0;   // x span kept clear on the top edge (empty when x0 > x1)
+    Dbu um5 = 5000;                  // 5 um, the search step along an edge
+};
+
+TileRules tileRules(const Rect& core, const std::vector<std::pair<Dbu, Dbu>>& pin_xy, const FloorplanOptions& opt, const Lef& lef,
+                    const LefSite* site) {
+    TileRules t;
+    t.core = core;
+    t.halo = lef.toDbu(opt.macro_halo);
+    t.sw = site->width;
+    t.sh = site->height;
+    t.band = lef.toDbu(opt.macro_pin_band);
+    t.um5 = lef.toDbu(5.0);
+    t.pins_x0 = core.x1;
+    t.pins_x1 = core.x0;
+    for (auto [x, y] : pin_xy) {   // pins on the top edge, with room to route them down
+        if (y < core.y1) continue;
+        t.pins_x0 = std::min(t.pins_x0, x - lef.toDbu(20.0));
+        t.pins_x1 = std::max(t.pins_x1, x + lef.toDbu(20.0));
+    }
+    return t;
+}
+
+bool onTopEdge(Orient o) { return o == Orient::N || o == Orient::FN; }
+Dbu topEdgeY(const TileRules& t, const LefMacro* m) { return t.core.y0 + roundDown(t.core.y1 - m->height - t.core.y0, t.sh); }
+
+struct PlacedMacro {
+    const LefMacro* m = nullptr;
+    Dbu x = 0, y = 0;
+    Orient o = Orient::FS;
+};
+
+// On the site grid, inside the core, leaving rows for cells, and off the I/O pins on the top edge
+bool legalAlone(const TileRules& t, const PlacedMacro& a) {
+    if (a.x < t.core.x0 || a.x + a.m->width > t.core.x1 || (a.x - t.core.x0) % t.sw) return false;
+    if (a.m->height + t.halo + 2 * t.sh > t.core.height()) return false;
+    if (onTopEdge(a.o) && a.x < t.pins_x1 && t.pins_x0 < a.x + a.m->width) return false;
+    return true;
+}
+
+// Two macros side by side with both halos between them, or on opposite edges with a clear band
+// of rows between the pins that face each other
+bool compatible(const TileRules& t, const PlacedMacro& a, const PlacedMacro& b) {
+    if (a.x + a.m->width + t.halo <= b.x - t.halo || b.x + b.m->width + t.halo <= a.x - t.halo) return true;
+    if (onTopEdge(a.o) == onTopEdge(b.o)) return false;
+    const PlacedMacro& lo = onTopEdge(a.o) ? b : a;
+    const PlacedMacro& hi = onTopEdge(a.o) ? a : b;
+    return (hi.y - t.halo) - (lo.y + lo.m->height + t.halo) >= t.band;
+}
+
+bool fitsWith(const TileRules& t, const PlacedMacro& a, const std::vector<PlacedMacro>& others, size_t self) {
+    if (!legalAlone(t, a)) return false;
+    for (size_t k = 0; k < others.size(); ++k) {
+        if (k != self && others[k].m && !compatible(t, a, others[k])) return false;
+    }
+    return true;
+}
+
+// Macros packed side by side along the bottom edge in the given order (netlist order without
+// connectivity), from the left or from the right end; those that do not fit go on the top edge in
+// the bottom edge's slots, taken from the other end (their power columns then line up with the
+// macros below them). Empty when they do not fit.
+std::vector<PlacedMacro> shelfMacros(const TileRules& t, const std::vector<const LefMacro*>& macros, const std::vector<size_t>& order = {},
+                                     bool from_right = false) {
+    std::vector<PlacedMacro> at(macros.size());
+    std::vector<std::pair<Dbu, Dbu>> slots;   // x, width
+    std::vector<size_t> over;
+    Dbu edge = from_right ? t.core.x1 : t.core.x0;   // the free end of the packed run
+    for (size_t n = 0; n < macros.size(); ++n) {
+        size_t k = order.empty() ? n : order[n];
+        Dbu x = from_right ? t.core.x0 + roundDown(edge - macros[k]->width - t.core.x0, t.sw) : edge;
+        PlacedMacro p{macros[k], x, t.core.y0, Orient::FS};
+        if (!legalAlone(t, p)) { over.push_back(k); continue; }
+        at[k] = p;
+        slots.push_back({x, macros[k]->width});
+        edge = from_right ? x - 2 * t.halo : t.core.x0 + roundUp(x + macros[k]->width + 2 * t.halo - t.core.x0, t.sw);
+    }
+    size_t s = slots.size();
+    const Dbu step = std::max(t.sw, roundUp(t.um5, t.sw));
+    for (size_t k : over) {
+        bool done = false;
+        while (s > 0 && !done) {
+            const auto [sx, sw] = slots[--s];
+            if (macros[k]->width > sw) continue;
+            PlacedMacro p{macros[k], sx, topEdgeY(t, macros[k]), Orient::N};
+            if (fitsWith(t, p, at, k)) { at[k] = p; done = true; }
+        }
+        // No bottom slot wide enough: the first place along the top edge, from the end the bottom
+        // row started at, in 5 um steps
+        for (int n = 0; !done; ++n) {
+            Dbu x = from_right ? t.core.x0 + n * step : t.core.x0 + roundDown(t.core.x1 - macros[k]->width - t.core.x0, t.sw) - n * step;
+            if (x < t.core.x0 || x + macros[k]->width > t.core.x1) break;
+            PlacedMacro p{macros[k], x, topEdgeY(t, macros[k]), Orient::N};
+            if (fitsWith(t, p, at, k)) { at[k] = p; done = true; }
+        }
+        if (!done) return {};
+    }
+    return at;
+}
+
 // Nearest point of the grid origin + k * step
 Dbu snapNearest(Dbu v, Dbu origin, Dbu step) {
     if (step <= 0) return v;
@@ -109,7 +222,129 @@ std::vector<TrackSpec> readTracksFile(const std::string& path) {
     return out;
 }
 
+// The parts of a block template DEF the floorplan takes over (coordinates in the LEF's DBU)
+struct TemplateDef {
+    Rect die;
+    std::vector<FpRow> rows;
+    struct Tracks { std::string layer; bool x; Dbu start; int count; Dbu step; };
+    std::vector<Tracks> tracks;
+    struct Pin { std::string name, layer; bool input = true; Rect shape; Dbu x = 0, y = 0; };
+    std::vector<Pin> pins;
+};
+
+TemplateDef readTemplateDef(const std::string& path, int lef_dbu) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("cannot open template DEF " + path);
+    std::vector<std::string> tok;
+    for (std::string line; std::getline(in, line);) {
+        size_t hash = line.find('#');   // comment to the end of the line
+        if (hash != std::string::npos) line.resize(hash);
+        std::istringstream ls(line);
+        for (std::string t; ls >> t;) tok.push_back(t);
+    }
+    size_t i = 0;
+    auto bad = [&](const std::string& what) { return std::runtime_error("template DEF " + path + ": " + what); };
+    auto need = [&]() -> const std::string& {
+        if (i >= tok.size()) throw bad("unexpected end of file");
+        return tok[i++];
+    };
+    double scale = 1;
+    auto num = [&]() { return static_cast<Dbu>(std::llround(std::stod(need()) * scale)); };
+    auto point = [&](Dbu& x, Dbu& y) {
+        if (need() != "(") throw bad("expected (");
+        x = num();
+        y = num();
+        if (need() != ")") throw bad("expected )");
+    };
+    auto skipStatement = [&]() { while (i < tok.size() && tok[i++] != ";") {} };
+    TemplateDef T;
+    bool have_die = false;
+    while (i < tok.size()) {
+        const std::string& k = tok[i++];
+        if (k == "UNITS") {
+            need(); need();   // DISTANCE MICRONS
+            int dbu = std::stoi(need());
+            scale = static_cast<double>(lef_dbu) / dbu;
+            skipStatement();
+        } else if (k == "DIEAREA") {
+            point(T.die.x0, T.die.y0);
+            point(T.die.x1, T.die.y1);
+            have_die = true;
+            skipStatement();
+        } else if (k == "ROW") {
+            FpRow r;
+            r.name = need();
+            need();   // site
+            r.x = num();
+            r.y = num();
+            std::string o = need();
+            r.orient = o == "FS" ? Orient::FS : o == "S" ? Orient::S : o == "FN" ? Orient::FN : Orient::N;
+            if (need() != "DO") throw bad("ROW " + r.name + ": expected DO");
+            r.count = std::stoi(need());
+            T.rows.push_back(r);
+            skipStatement();
+        } else if (k == "TRACKS") {
+            TemplateDef::Tracks t;
+            t.x = need() == "X";
+            t.start = num();
+            need();   // DO
+            t.count = std::stoi(need());
+            need();   // STEP
+            t.step = num();
+            need();   // LAYER
+            t.layer = need();
+            T.tracks.push_back(t);
+            skipStatement();
+        } else if (k == "PINS") {
+            skipStatement();
+            while (i < tok.size() && tok[i] != "END") {
+                if (need() != "-") throw bad("expected - in PINS");
+                TemplateDef::Pin p;
+                p.name = need();
+                bool placed = false;
+                while (i < tok.size() && tok[i] != ";") {
+                    const std::string& w = tok[i++];
+                    if (w == "DIRECTION") p.input = need() != "OUTPUT";
+                    else if (w == "LAYER") {
+                        p.layer = need();
+                        point(p.shape.x0, p.shape.y0);
+                        point(p.shape.x1, p.shape.y1);
+                    } else if (w == "PLACED" || w == "FIXED") {
+                        point(p.x, p.y);
+                        placed = true;
+                    }
+                }
+                i++;   // ;
+                if (p.layer.empty() || !placed) throw bad("pin " + p.name + " has no layer or placement");
+                T.pins.push_back(p);
+            }
+            i += 2;   // END PINS
+        } else if (k == "COMPONENTS" || k == "NETS" || k == "SPECIALNETS") {
+            // nothing to take over: skip to the section's END
+            while (i + 1 < tok.size() && !(tok[i] == "END" && tok[i + 1] == k)) i++;
+            i += 2;
+        }
+    }
+    if (!have_die || T.rows.empty()) throw bad("no DIEAREA or no ROWs");
+    return T;
+}
+
 } // namespace
+
+void applyTinyTapeoutPdn(FloorplanOptions& o) {
+    o.strap_layer = "Metal4";
+    o.top_layer.clear();          // TopMetal1 belongs to the chip-level grid
+    o.strap_width = 2.1;
+    o.strap_pitch = 50.0;
+    // LibreLane's grid for a Tiny Tapeout tile: VPWR centred 10 um into the core, VGND 2 um beside it
+    o.strap_offset = 10.0;
+    o.strap_spacing = 2.0;
+    o.snap_straps = false;
+    o.power_net = "VPWR";
+    o.ground_net = "VGND";
+    o.power_pin_per_strap = true;
+    o.macro_column_straps = true;
+}
 
 int insertTieCells(CellNetlist& nl, const Library& lib, const std::string& tie_lo, const std::string& tie_hi) {
     const LibCell* cells[2] = {lib.find(tie_lo), lib.find(tie_hi)};
@@ -149,6 +384,12 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
     Floorplan fp;
     fp.design = nl.name;
     fp.dbu = lef.dbu;
+    fp.power_names[0] = opt.power_net;
+    fp.power_names[1] = opt.ground_net;
+    fp.power_pin_per_strap = opt.power_pin_per_strap;
+    const bool tmpl = !opt.template_def.empty();
+    TemplateDef T;
+    if (tmpl) T = readTemplateDef(opt.template_def, lef.dbu);
     fp.site = lef.findSite(opt.site);
     if (!fp.site) throw std::runtime_error("site " + opt.site + " is not in the LEF");
     const Dbu sw = fp.site->width, sh = fp.site->height, grid = lef.manufacturing_grid;
@@ -207,7 +448,19 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
     };
 
     Dbu core_w, core_h;
-    if (opt.die_width > 0 && opt.die_height > 0) {
+    if (tmpl) {
+        // The template's rows are the core
+        fp.die = T.die;
+        fp.core = {T.rows[0].x, T.rows[0].y, T.rows[0].x, T.rows[0].y};
+        for (const FpRow& r : T.rows) {
+            fp.core.x0 = std::min(fp.core.x0, r.x);
+            fp.core.y0 = std::min(fp.core.y0, r.y);
+            fp.core.x1 = std::max(fp.core.x1, r.x + r.count * sw);
+            fp.core.y1 = std::max(fp.core.y1, r.y + sh);
+        }
+        core_w = fp.core.width();
+        core_h = fp.core.height();
+    } else if (opt.die_width > 0 && opt.die_height > 0) {
         fp.die = {0, 0, roundDown(um(opt.die_width), grid), roundDown(um(opt.die_height), grid)};
         fp.core.x0 = roundUp(margin, sw);
         fp.core.y0 = roundUp(margin, ygrid);
@@ -249,8 +502,49 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
     fp.core.x1 = fp.core.x0 + core_w;
     fp.core.y1 = fp.core.y0 + core_h;
 
-    // Macros: fixed, site and row aligned, inside the core
-    {
+    // Macros: fixed, site and row aligned, inside the core. In a template (a Tiny Tapeout tile) they
+    // go where options.macro_places says (planTemplateMacros: from connectivity), or else on the
+    // bottom and top edges in netlist order (shelfMacros); see TileRules for what is legal.
+    if (tmpl && !opt.defer_macros && !macro_instances.empty()) {
+        std::vector<std::pair<Dbu, Dbu>> pin_xy;
+        for (const auto& p : T.pins) pin_xy.push_back({p.x, p.y});
+        const TileRules rules = tileRules(fp.core, pin_xy, opt, lef, fp.site);
+        std::vector<const LefMacro*> ms;
+        for (int idx : macro_instances) {
+            const FpComponent& c = fp.components[idx];
+            if (c.macro->height + halo + 2 * sh > core_h) throw std::runtime_error("macro " + nl.instances[c.instance].name + " is too tall for the tile");
+            ms.push_back(c.macro);
+        }
+        std::vector<PlacedMacro> at(ms.size());
+        if (opt.macro_places.empty()) {
+            at = shelfMacros(rules, ms);
+            if (at.empty()) throw std::runtime_error("the macros do not fit on the tile's bottom and top edges");
+        } else {
+            for (const MacroPlace& mp : opt.macro_places) {
+                auto it = std::find(macro_instances.begin(), macro_instances.end(), mp.instance);
+                if (it == macro_instances.end()) throw std::runtime_error("a macro placement names an instance that is not a macro");
+                at[it - macro_instances.begin()] = {fp.components[mp.instance].macro, mp.x, mp.y, mp.orient};
+            }
+            for (size_t k = 0; k < at.size(); ++k) {
+                const std::string& name = nl.instances[macro_instances[k]].name;
+                if (!at[k].m) throw std::runtime_error("macro " + name + " has no placement");
+                bool edge = onTopEdge(at[k].o) ? at[k].y == topEdgeY(rules, at[k].m) : at[k].y == fp.core.y0;
+                if (!edge || !fitsWith(rules, at[k], at, k)) throw std::runtime_error("the placement of macro " + name + " is not legal on this tile");
+            }
+        }
+        for (size_t k = 0; k < at.size(); ++k) {
+            FpComponent& c = fp.components[macro_instances[k]];
+            c.x = at[k].x;
+            c.y = at[k].y;
+            c.orient = at[k].o;
+            c.placed = c.fixed = true;
+            Rect b{c.x - halo, c.y - halo, c.x + c.macro->width + halo, c.y + c.macro->height + halo};
+            b.x0 = std::max(b.x0, fp.core.x0); b.y0 = std::max(b.y0, fp.core.y0);
+            b.x1 = std::min(b.x1, fp.core.x1); b.y1 = std::min(b.y1, fp.core.y1);
+            fp.macro_blockages.push_back(b);
+        }
+    }
+    if (!tmpl) {
         std::vector<std::pair<Dbu, Dbu>> at;
         Dbu shelves = packMacros(core_w - column, &at);
         if (shelves > core_h) throw std::runtime_error("the macros do not fit in the core");
@@ -273,7 +567,25 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
 
     // Rows, alternately N and FS (flipped rows share their power rails), cut around macros
     int nrows = static_cast<int>(core_h / sh);
-    for (int r = 0; r < nrows; ++r) {
+    for (const FpRow& tr : T.rows) {   // template rows, cut around the macros
+        std::vector<Interval> blocked;
+        for (const Rect& b : fp.macro_blockages) {
+            if (b.y0 < tr.y + sh && tr.y < b.y1) blocked.push_back({b.x0, b.x1});
+        }
+        if (blocked.empty()) { fp.rows.push_back(tr); continue; }
+        int seg = 0;
+        for (const Interval& iv : subtract(tr.x, tr.x + tr.count * sw, blocked)) {
+            Dbu x0 = tr.x + roundUp(iv.lo - tr.x, sw), x1 = tr.x + roundDown(iv.hi - tr.x, sw);
+            if (x1 - x0 < sw) continue;
+            FpRow row = tr;
+            row.name = tr.name + (seg ? "_" + std::to_string(seg) : "");
+            row.x = x0;
+            row.count = static_cast<int>((x1 - x0) / sw);
+            fp.rows.push_back(row);
+            seg++;
+        }
+    }
+    for (int r = 0; r < nrows && !tmpl; ++r) {
         Dbu y = fp.core.y0 + r * sh;
         std::vector<Interval> blocked;
         for (const Rect& b : fp.macro_blockages) {
@@ -297,7 +609,13 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
 
     // Routing tracks over the whole die
     std::vector<TrackSpec> specs;
-    if (!opt.tracks_file.empty()) specs = readTracksFile(opt.tracks_file);
+    if (tmpl) {
+        for (const auto& t : T.tracks) {
+            int li = lef.layerIndex(t.layer);
+            if (li < 0) throw std::runtime_error("template tracks for unknown layer " + t.layer);
+            fp.tracks.push_back({li, t.x, t.start, t.step, t.count});
+        }
+    } else if (!opt.tracks_file.empty()) specs = readTracksFile(opt.tracks_file);
     else {
         for (int li : lef.routingLayers()) {
             const LefLayer& L = lef.layers[li];
@@ -319,9 +637,31 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
         fp.tracks.push_back(t);
     }
 
+    // Template pins: exactly where the template puts them, matched to the ports by name
+    if (tmpl) {
+        std::map<std::string, int> bit_of;
+        for (size_t b = 0; b < nl.port_bits.size(); ++b) bit_of[nl.port_bits[b].name] = static_cast<int>(b);
+        for (const auto& tp : T.pins) {
+            auto it = bit_of.find(tp.name);
+            if (it == bit_of.end()) throw std::runtime_error("template pin " + tp.name + " is not a port of " + nl.name);
+            if (nl.port_bits[it->second].is_input != tp.input) throw std::runtime_error("port " + tp.name + " has the other direction in the template");
+            FpPin p;
+            p.port_bit = it->second;
+            p.layer = lef.layerIndex(tp.layer);
+            if (p.layer < 0) throw std::runtime_error("template pin " + tp.name + " is on unknown layer " + tp.layer);
+            p.x = tp.x;
+            p.y = tp.y;
+            p.shape = tp.shape;
+            Rect r{p.x + p.shape.x0, p.y + p.shape.y0, p.x + p.shape.x1, p.y + p.shape.y1};
+            p.side = r.y1 >= fp.die.y1 ? 'T' : r.y0 <= fp.die.y0 ? 'B' : r.x0 <= fp.die.x0 ? 'L' : 'R';
+            fp.pins.push_back(p);
+            bit_of.erase(it);
+        }
+        if (!bit_of.empty()) throw std::runtime_error("port " + bit_of.begin()->first + " has no pin in the template");
+    }
     // I/O pins on the die edge: inputs on the left and bottom, outputs on the right and top,
     // each on a routing track of the edge's pin layer, spread evenly
-    {
+    if (!tmpl) {
         int hl = lef.layerIndex(opt.pin_hlayer), vl = lef.layerIndex(opt.pin_vlayer);
         if (hl < 0 || vl < 0) throw std::runtime_error("pin layers " + opt.pin_hlayer + "/" + opt.pin_vlayer + " are not in the LEF");
         auto slots = [&](int layer, bool x_tracks, Dbu lo, Dbu hi) {
@@ -392,8 +732,10 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
     // Power grid: Metal1 rails along every row boundary, vertical straps, horizontal top straps,
     // via stacks where the same net crosses, and top-strap vias onto the macros' own power pins
     if (opt.pdn) {
-        int rl = lef.layerIndex(opt.rail_layer), sl = lef.layerIndex(opt.strap_layer), tl = lef.layerIndex(opt.top_layer);
-        if (rl < 0 || sl < 0 || tl < 0 || !(rl < sl && sl < tl)) {
+        int rl = lef.layerIndex(opt.rail_layer), sl = lef.layerIndex(opt.strap_layer);
+        const bool top = !opt.top_layer.empty();
+        int tl = top ? lef.layerIndex(opt.top_layer) : sl + 1;
+        if (rl < 0 || sl < 0 || tl < 0 || !(rl < sl && sl < tl) || tl >= static_cast<int>(lef.layers.size())) {
             fp.notes.push_back("power grid skipped: layers " + opt.rail_layer + " < " + opt.strap_layer + " < " + opt.top_layer + " not found in the LEF");
         } else {
             const Dbu rw = roundUp(um(opt.rail_width), 2 * grid), stw = roundUp(um(opt.strap_width), 2 * grid), tw = roundUp(um(opt.top_width), 2 * grid);
@@ -423,6 +765,8 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
             for (const auto& row : SL.table) for (Dbu v : row) strap_gap = std::max(strap_gap, v);
             const Dbu top_gap = std::max(TL.spacing, grid);
             Dbu pitch = std::min(um(opt.strap_pitch), core_w);
+            const Dbu first = opt.strap_offset >= 0 ? um(opt.strap_offset) : pitch / 4;
+            const Dbu pair = opt.strap_spacing >= 0 ? stw + um(opt.strap_spacing) : pitch / 2;
             struct Strap { int net; Dbu c; Interval span; };
             std::vector<Strap> straps;
             auto freeSpans = [&](Dbu c) {
@@ -432,15 +776,145 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
                 }
                 return subtract(fp.core.y0 - rw / 2, fp.core.y1 + rw / 2, blocked);
             };
-            for (Dbu base = fp.core.x0 + pitch / 4; base < fp.core.x1; base += pitch) {
+            // With macro column straps, the regular straps stay clear of the macros and their halos
+            auto nearMacro = [&](Dbu c) {
+                if (!opt.macro_column_straps) return false;
+                for (const Rect& b : fp.macro_blockages) {
+                    if (b.x0 < c + stw / 2 + strap_gap && c - stw / 2 - strap_gap < b.x1) return true;
+                }
+                return false;
+            };
+            for (Dbu base = fp.core.x0 + first; base < fp.core.x1; base += pitch) {
                 for (int net = 0; net < 2; ++net) {
-                    Dbu c = snapNearest(base + net * (pitch / 2), fp.die.x0 + SL.offset_x, SL.prefPitch());
-                    if (c - stw / 2 < fp.core.x0 || c + stw / 2 > fp.core.x1) continue;
+                    Dbu c = opt.snap_straps ? snapNearest(base + net * pair, fp.die.x0 + SL.offset_x, SL.prefPitch()) : roundDown(base + net * pair, grid);
+                    if (c - stw / 2 < fp.core.x0 || c + stw / 2 > fp.core.x1 || nearMacro(c)) continue;
                     for (const Interval& iv : freeSpans(c)) {
                         if (iv.hi - iv.lo >= sh) straps.push_back({net, c, iv});
                     }
                 }
             }
+            // Straps over each macro, full height, on pairs of its own power and ground columns (as
+            // Ken Pettit's Tiny Tapeout SRAM walkthrough does): a strap lying on a column is the
+            // connection. A column qualifies when it is one supply net, at least a strap wide, and
+            // covers the macro's height but for short gaps (IHP SRAMs: VDD! below and VDDARRAY!
+            // above a ~6.6 um gap with no metal in it, on the same columns).
+            // Whether macro [m] has a supply column of [net] under a strap centred at [x], over its
+            // whole height but for short gaps, so a strap may cross it there
+            auto hasColumn = [&](const FpComponent& m, Dbu x, int net) {
+                const Dbu mh = m.macro->height;
+                std::vector<Interval> ys;
+                for (const LefPin& p : m.macro->pins) {
+                    if (!p.isSupply()) continue;
+                    int pn = p.use == PinUse::POWER ? 0 : 1;
+                    for (const LefShape& s : p.shapes) {
+                        if (s.layer != sl) continue;
+                        Rect r = s.rect;
+                        if (m.orient == Orient::S || m.orient == Orient::FN) { Dbu x0 = m.macro->width - r.x1; r.x1 = m.macro->width - r.x0; r.x0 = x0; }
+                        if (m.x + r.x0 > x - stw / 2 || m.x + r.x1 < x + stw / 2) continue;
+                        if (pn != net) return false;
+                        if (m.orient == Orient::FS || m.orient == Orient::S) { Dbu y0 = mh - r.y1; r.y1 = mh - r.y0; r.y0 = y0; }
+                        ys.push_back({r.y0, r.y1});
+                    }
+                }
+                if (ys.empty()) return false;
+                Dbu cur = 0, worst = 0;
+                for (const Interval& iv : merge(ys)) { worst = std::max(worst, iv.lo - cur); cur = std::max(cur, iv.hi); }
+                return std::max(worst, mh - cur) <= um(8.0);
+            };
+            int unfed_pins = 0;
+            for (int idx : opt.macro_column_straps ? macro_instances : std::vector<int>{}) {
+                const FpComponent& c = fp.components[idx];
+                const Dbu mh = c.macro->height;
+                struct Col { Dbu x0, x1; std::vector<Interval> ys[2]; std::set<std::string> pins; };
+                std::map<std::pair<Dbu, Dbu>, Col> cols;
+                std::set<std::string> supplies;
+                for (const LefPin& p : c.macro->pins) {
+                    if (!p.isSupply()) continue;
+                    int net = p.use == PinUse::POWER ? 0 : 1;
+                    for (const LefShape& s : p.shapes) {
+                        if (s.layer != sl) continue;
+                        Rect r = s.rect;
+                        if (c.orient == Orient::FS || c.orient == Orient::S) { Dbu y0 = mh - r.y1; r.y1 = mh - r.y0; r.y0 = y0; }
+                        if (c.orient == Orient::S || c.orient == Orient::FN) { Dbu x0 = c.macro->width - r.x1; r.x1 = c.macro->width - r.x0; r.x0 = x0; }
+                        Col& col = cols[{r.x0, r.x1}];
+                        col.x0 = r.x0; col.x1 = r.x1;
+                        col.ys[net].push_back({r.y0, r.y1});
+                        col.pins.insert(p.name);
+                        supplies.insert(p.name);
+                    }
+                }
+                struct Good { Dbu centre; int net; std::set<std::string> pins; };
+                std::vector<Good> good;
+                for (auto& [key, col] : cols) {
+                    if (!col.ys[0].empty() && !col.ys[1].empty()) continue;
+                    int net = col.ys[0].empty() ? 1 : 0;
+                    if (col.x1 - col.x0 < stw) continue;
+                    Dbu cur = 0, worst = 0;
+                    for (const Interval& iv : merge(col.ys[net])) { worst = std::max(worst, iv.lo - cur); cur = std::max(cur, iv.hi); }
+                    worst = std::max(worst, mh - cur);
+                    if (worst > um(8.0)) continue;
+                    good.push_back({c.x + (col.x0 + col.x1) / 2, net, col.pins});
+                }
+                std::sort(good.begin(), good.end(), [](const Good& a, const Good& b) { return a.centre < b.centre; });
+                // Candidate pairs: a power column and the nearest ground column right of it
+                struct Cand { size_t p, g; };
+                std::vector<Cand> cands;
+                for (size_t i = 0; i < good.size(); ++i) {
+                    if (good[i].net != 0) continue;
+                    for (size_t j = i + 1; j < good.size(); ++j) {
+                        if (good[j].net != 1) continue;
+                        Dbu d = good[j].centre - good[i].centre;
+                        if (d >= stw + strap_gap && d <= um(20.0)) cands.push_back({i, j});
+                        break;
+                    }
+                }
+                std::vector<Dbu> taken;
+                auto fits = [&](const Cand& k) {
+                    for (Dbu t : taken)
+                        if (std::llabs(t - good[k.p].centre) < stw + strap_gap || std::llabs(t - good[k.g].centre) < stw + strap_gap) return false;
+                    return true;
+                };
+                std::set<std::string> fed;
+                auto take = [&](const Cand& k) {
+                    for (size_t q : {k.p, k.g}) {
+                        Dbu x = roundDown(good[q].centre, grid);
+                        int net = good[q].net;
+                        // Macros stacked at the same x share their straps
+                        bool dup = false;
+                        for (const Strap& s : straps) dup = dup || (s.net == net && s.c == x);
+                        if (!dup) {
+                            // Full height, except across another macro with no column of this net
+                            // under the strap
+                            std::vector<Interval> cut;
+                            for (size_t o = 0; o < macro_instances.size(); ++o) {
+                                if (macro_instances[o] == idx) continue;
+                                const FpComponent& m = fp.components[macro_instances[o]];
+                                const Rect b{m.x - halo, m.y - halo, m.x + m.macro->width + halo, m.y + m.macro->height + halo};
+                                if (!(b.x0 < x + stw / 2 && x - stw / 2 < b.x1)) continue;
+                                if (!hasColumn(m, x, net)) cut.push_back({b.y0, b.y1});
+                            }
+                            for (const Interval& iv : subtract(fp.core.y0 - rw / 2, fp.core.y1 + rw / 2, cut)) {
+                                if (iv.hi - iv.lo >= sh) straps.push_back({net, x, iv});
+                            }
+                        }
+                        taken.push_back(good[q].centre);
+                        fed.insert(good[q].pins.begin(), good[q].pins.end());
+                    }
+                };
+                // Left to right, at least half the strap pitch apart; then a pair for any supply pin still unfed
+                Dbu last = -(1LL << 50);
+                for (const Cand& k : cands) {
+                    if (good[k.p].centre - last >= pitch / 2 && fits(k)) { take(k); last = good[k.p].centre; }
+                }
+                for (const std::string& pin : supplies) {
+                    for (const Cand& k : cands) {
+                        if (fed.count(pin)) break;
+                        if ((good[k.p].pins.count(pin) || good[k.g].pins.count(pin)) && fits(k)) take(k);
+                    }
+                    if (!fed.count(pin)) unfed_pins++;
+                }
+            }
+            if (unfed_pins) fp.notes.push_back(std::to_string(unfed_pins) + " macro supply pins have no power column a strap can lie on");
             auto railHasStrap = [&](const Rail& r) {
                 for (const Strap& s : straps) {
                     if (s.net == r.net && s.c - stw / 2 >= r.x.lo && s.c + stw / 2 <= r.x.hi && r.y - rw / 2 >= s.span.lo && r.y + rw / 2 <= s.span.hi) return true;
@@ -482,7 +956,7 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
             Dbu tpitch = std::min(um(opt.top_pitch), core_h);
             struct Top { int net; Dbu c; };
             std::vector<Top> tops;
-            for (Dbu base = fp.core.y0 + tpitch / 4; base < fp.core.y1; base += tpitch) {
+            for (Dbu base = fp.core.y0 + tpitch / 4; top && base < fp.core.y1; base += tpitch) {
                 for (int net = 0; net < 2; ++net) {
                     Dbu c = roundDown(base + net * (tpitch / 2), grid);
                     if (c - tw / 2 < fp.core.y0 || c + tw / 2 > fp.core.y1) continue;
@@ -492,6 +966,7 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
             // Repair: a strap segment no top strap crosses (a short one under a macro) gets one
             int floating = 0;
             for (const Strap& s : straps) {
+                if (!top) break;
                 bool reached = false;
                 for (const Top& t : tops) reached |= t.net == s.net && t.c - tw / 2 >= s.span.lo && t.c + tw / 2 <= s.span.hi;
                 if (reached) continue;
@@ -592,16 +1067,20 @@ Floorplan buildFloorplan(const CellNetlist& nl, const Lef& lef, const FloorplanO
                 }
             }
             if (missing) fp.notes.push_back(std::to_string(missing) + " power-grid crossings too small for a via");
-            if (!macro_instances.empty() && macro_vias == 0) fp.notes.push_back("no top strap reaches a macro power pin; lower --top-pitch");
+            if (!macro_instances.empty() && macro_vias == 0 && top) fp.notes.push_back("no top strap reaches a macro power pin; lower --top-pitch");
         }
     }
     return fp;
 }
 
-int insertFillers(Floorplan& fp, const Lef& lef, const std::vector<std::string>& names) {
-    std::vector<const LefMacro*> fills;
+int insertFillers(Floorplan& fp, const Lef& lef, const std::vector<std::string>& names, const std::vector<std::string>& decap_names) {
+    std::vector<const LefMacro*> fills, decaps;
+    auto widest = [](const LefMacro* a, const LefMacro* b) { return a->width > b->width; };
     for (const auto& n : names) if (const LefMacro* m = lef.findMacro(n)) fills.push_back(m);
-    std::sort(fills.begin(), fills.end(), [](const LefMacro* a, const LefMacro* b) { return a->width > b->width; });
+    for (const auto& n : decap_names) if (const LefMacro* m = lef.findMacro(n)) decaps.push_back(m);
+    std::sort(fills.begin(), fills.end(), widest);
+    std::sort(decaps.begin(), decaps.end(), widest);
+    fills.insert(fills.begin(), decaps.begin(), decaps.end());   // decaps first, widest first
     if (fills.empty()) return 0;
     fp.fillers.clear();
     const Dbu sw = fp.site->width;
@@ -685,4 +1164,186 @@ std::vector<std::string> checkFloorplan(const Floorplan& fp, const CellNetlist& 
         }
     }
     return bad;
+}
+
+std::vector<std::vector<MacroPlace>> planTemplateMacros(const Floorplan& fp0, const CellNetlist& nl, const Lef& lef, const FloorplanOptions& opt,
+                                                        size_t count) {
+    std::vector<int> macros;   // component index (= instance index)
+    for (size_t i = 0; i < fp0.components.size(); ++i)
+        if (fp0.components[i].macro->cls == MacroClass::BLOCK) macros.push_back(static_cast<int>(i));
+    if (macros.empty()) return {};
+    std::vector<std::pair<Dbu, Dbu>> pin_xy;
+    for (const FpPin& p : fp0.pins) pin_xy.push_back({p.x, p.y});
+    const TileRules t = tileRules(fp0.core, pin_xy, opt, lef, fp0.site);
+    std::vector<const LefMacro*> ms;
+    for (int idx : macros) ms.push_back(fp0.components[idx].macro);
+
+    // Pin centres (average of the pin's shapes) of instance i's pin k, relative to its origin, upright
+    auto pinOffset = [&](int i, size_t k, double& ox, double& oy) {
+        const LefMacro* m = fp0.components[i].macro;
+        int p = m->pinIndex(nl.instances[i].cell->pins[k].name);
+        ox = m->width / 2.0;
+        oy = m->height / 2.0;
+        if (p < 0 || m->pins[p].shapes.empty()) return;
+        double sx = 0, sy = 0;
+        for (const LefShape& s : m->pins[p].shapes) { sx += (s.rect.x0 + s.rect.x1) / 2.0; sy += (s.rect.y0 + s.rect.y1) / 2.0; }
+        ox = sx / m->pins[p].shapes.size();
+        oy = sy / m->pins[p].shapes.size();
+    };
+
+    // The macros' signal nets: the bounding box of their other pins (cells where global placement put
+    // them, I/O pins), and the macro pins on each
+    struct MPin { size_t macro; double ox, oy; };
+    struct Net { double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300; std::vector<MPin> pins; };
+    std::vector<Net> nets;
+    std::vector<int> net_id(nl.netCount(), -1);
+    std::vector<char> is_macro(fp0.components.size(), 0);
+    for (int idx : macros) is_macro[idx] = 1;
+    for (size_t q = 0; q < macros.size(); ++q) {
+        const auto& inst = nl.instances[macros[q]];
+        for (size_t k = 0; k < inst.pin_net.size(); ++k) {
+            int n = inst.pin_net[k];
+            if (n < 2) continue;
+            if (net_id[n] < 0) { net_id[n] = static_cast<int>(nets.size()); nets.emplace_back(); }
+            MPin mp{q, 0, 0};
+            pinOffset(macros[q], k, mp.ox, mp.oy);
+            nets[net_id[n]].pins.push_back(mp);
+        }
+    }
+    auto grow = [](Net& n, double x, double y) { n.x0 = std::min(n.x0, x); n.x1 = std::max(n.x1, x); n.y0 = std::min(n.y0, y); n.y1 = std::max(n.y1, y); };
+    for (size_t i = 0; i < fp0.components.size(); ++i) {
+        if (is_macro[i] || !fp0.components[i].placed) continue;
+        const auto& inst = nl.instances[i];
+        // A cell on one net only (a tie cell on a macro pin) sits wherever its macro is: no evidence
+        int signal_pins = 0;
+        for (int n : inst.pin_net) signal_pins += n >= 2;
+        if (signal_pins < 2) continue;
+        for (size_t k = 0; k < inst.pin_net.size(); ++k) {
+            int n = inst.pin_net[k];
+            if (n < 2 || net_id[n] < 0) continue;
+            double ox, oy;
+            pinOffset(static_cast<int>(i), k, ox, oy);
+            grow(nets[net_id[n]], fp0.components[i].x + ox, fp0.components[i].y + oy);
+        }
+    }
+    for (const FpPin& p : fp0.pins) {
+        int n = nl.port_bits[p.port_bit].net;
+        if (n >= 2 && net_id[n] >= 0) grow(nets[net_id[n]], p.x + (p.shape.x0 + p.shape.x1) / 2.0, p.y + (p.shape.y0 + p.shape.y1) / 2.0);
+    }
+
+    // A macro also pushes out the cells global placement put where it goes: each one moves to the
+    // macro's free side, lengthening its nets. Per macro and edge, the cells sorted by x with the
+    // prefix sums of (distance to move) x (nets on the cell).
+    struct Pushed { std::vector<double> x, sum; };
+    std::vector<std::array<Pushed, 2>> pushed(ms.size());
+    {
+        std::vector<std::tuple<double, double, int>> cells;   // centre x, centre y, signal nets
+        for (size_t i = 0; i < fp0.components.size(); ++i) {
+            const FpComponent& c = fp0.components[i];
+            if (is_macro[i] || !c.placed || c.macro->cls != MacroClass::CORE) continue;
+            int nets_on = 0;
+            for (int n : nl.instances[i].pin_net) nets_on += n >= 2;
+            if (nets_on >= 2) cells.emplace_back(c.x + c.macro->width / 2.0, c.y + c.macro->height / 2.0, nets_on);
+        }
+        std::sort(cells.begin(), cells.end());
+        for (size_t q = 0; q < ms.size(); ++q) {
+            for (int top = 0; top < 2; ++top) {
+                Pushed& p = pushed[q][top];
+                double limit = top ? topEdgeY(t, ms[q]) - t.halo : t.core.y0 + ms[q]->height + t.halo;
+                p.sum.push_back(0);
+                for (const auto& [cx, cy, k] : cells) {
+                    double d = top ? cy - limit : limit - cy;
+                    p.x.push_back(cx);
+                    p.sum.push_back(p.sum.back() + (d > 0 ? d * k : 0));
+                }
+            }
+        }
+    }
+    auto pushCost = [&](size_t q, const PlacedMacro& a) {
+        const Pushed& p = pushed[q][onTopEdge(a.o)];
+        size_t lo = std::lower_bound(p.x.begin(), p.x.end(), static_cast<double>(a.x - t.halo)) - p.x.begin();
+        size_t hi = std::upper_bound(p.x.begin(), p.x.end(), static_cast<double>(a.x + a.m->width + t.halo)) - p.x.begin();
+        return p.sum[hi] - p.sum[lo];
+    };
+
+    // Wirelength of the macro nets for the macros placed so far (m == nullptr: not yet), plus the
+    // cells they push out
+    auto cost = [&](const std::vector<PlacedMacro>& at) {
+        double total = 0;
+        for (size_t q = 0; q < at.size(); ++q)
+            if (at[q].m) total += pushCost(q, at[q]);
+        for (const Net& n : nets) {
+            double x0 = n.x0, y0 = n.y0, x1 = n.x1, y1 = n.y1;
+            for (const MPin& p : n.pins) {
+                const PlacedMacro& a = at[p.macro];
+                if (!a.m) continue;
+                double x = a.x + (a.o == Orient::FN || a.o == Orient::S ? a.m->width - p.ox : p.ox);
+                double y = a.y + (a.o == Orient::FS || a.o == Orient::S ? a.m->height - p.oy : p.oy);
+                x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+            }
+            if (x1 >= x0) total += (x1 - x0) + (y1 - y0);
+        }
+        return total;
+    };
+
+    // The search keeps the macros packed as netlist order does (a compact row leaves the logic
+    // compact; free positions spread it out), and chooses which macro takes which slot, which end
+    // the row is packed from, and each macro's x-mirror. Every order is tried for up to 6 macros,
+    // otherwise pairwise swaps from netlist order.
+    auto mirrored = [](Orient o) { return o == Orient::N ? Orient::FN : o == Orient::FN ? Orient::N : o == Orient::FS ? Orient::S : Orient::FS; };
+    auto bestMirrors = [&](std::vector<PlacedMacro>& at) {
+        double v = cost(at);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t q = 0; q < at.size(); ++q) {
+                at[q].o = mirrored(at[q].o);
+                double w = cost(at);
+                if (w < v - 1e-6 * std::max(1.0, v)) v = w;
+                else at[q].o = mirrored(at[q].o);
+            }
+        }
+        return v;
+    };
+    double best = 1e300;
+    std::vector<std::pair<double, std::vector<PlacedMacro>>> ranked;
+    auto consider = [&](const std::vector<size_t>& order) {
+        for (bool right : {false, true}) {
+            std::vector<PlacedMacro> tr = shelfMacros(t, ms, order, right);
+            if (tr.empty()) continue;
+            double v = bestMirrors(tr);
+            ranked.push_back({v, tr});
+            if (v < best - 1e-6 * std::max(1.0, best)) best = v;
+        }
+    };
+    std::vector<size_t> order(macros.size());
+    for (size_t q = 0; q < order.size(); ++q) order[q] = q;
+    if (order.size() <= 6) {
+        do consider(order); while (std::next_permutation(order.begin(), order.end()));
+    } else {
+        consider(order);
+        for (bool better = true; better;) {
+            better = false;
+            for (size_t a = 0; a < order.size(); ++a)
+                for (size_t b = a + 1; b < order.size(); ++b) {
+                    double before = best;
+                    std::swap(order[a], order[b]);
+                    consider(order);
+                    if (best < before) better = true;
+                    else std::swap(order[a], order[b]);
+                }
+        }
+    }
+    // The best distinct plans, cheapest first (identical macros make many orders the same plan)
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    std::vector<std::vector<MacroPlace>> out;
+    std::set<std::vector<std::tuple<Dbu, Dbu, int, std::string>>> seen;
+    for (const auto& [v, at] : ranked) {
+        if (out.size() >= count) break;
+        std::vector<std::tuple<Dbu, Dbu, int, std::string>> key;   // what the layout looks like: macro type per position
+        for (const PlacedMacro& p : at) key.emplace_back(p.x, p.y, static_cast<int>(p.o), p.m->name);
+        std::sort(key.begin(), key.end());
+        std::vector<MacroPlace> plan;
+        for (size_t q = 0; q < at.size(); ++q) plan.push_back({macros[q], at[q].x, at[q].y, at[q].o});
+        if (seen.insert(key).second) out.push_back(plan);
+    }
+    return out;
 }

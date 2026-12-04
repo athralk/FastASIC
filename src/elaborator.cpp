@@ -1999,8 +1999,12 @@ class Elaborator {
     }
 
     NodePtr portBit(const std::string& name, size_t line, const char* what) const {
+        // An input port, or a 1-bit wire aliasing one (Hardcaml writes "assign _77 = clk;"): the
+        // live-register check in run() traces the wire back and still rejects gated or derived clocks
         const Signal& sig = lookupSignal(name, line);
-        if (sig.kind != NetKind::INPUT || sig.bits.size() != 1) errorAt(line, std::string(what) + " '" + name + "' must be a 1-bit input port");
+        bool wire = sig.kind != NetKind::INPUT && !sig.is_reg && !sig.is_memory;
+        if ((sig.kind != NetKind::INPUT && !wire) || sig.bits.size() != 1)
+            errorAt(line, std::string(what) + " '" + name + "' must be a 1-bit input port or a wire assigned from one");
         return sig.bits[0];
     }
 

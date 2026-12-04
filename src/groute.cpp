@@ -1,6 +1,7 @@
 // Global router: gcell capacity from real tracks, pattern routing, negotiated rip-up and reroute
 // with A* maze routing, then layer assignment
 #include "../include/groute.hpp"
+#include "../include/progress.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -219,6 +220,15 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
             if (net < 2) continue;
             double ox = info[k].first.first, oy = info[k].first.second;
             orientOffset(c.orient, static_cast<double>(c.macro->width), static_cast<double>(c.macro->height), ox, oy);
+            // A macro pin on its bottom or top edge is reached by an escape a little outside the
+            // macro (droute): the pin's gcell is the one there, not the one inside the macro, whose
+            // boundary next to the edge may have no free track at all
+            if (c.macro->cls == MacroClass::BLOCK) {
+                const double edge = static_cast<double>(lef.toDbu(1.0)), out = static_cast<double>(lef.toDbu(2.0));
+                const double h = static_cast<double>(c.macro->height);
+                if (oy >= h - edge) oy = h + out;
+                else if (oy <= edge) oy = -out;
+            }
             by_net[net].push_back({G.id(G.cellX(c.x + ox), G.cellY(c.y + oy)), info[k].second});
         }
     }
@@ -438,6 +448,7 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
     int stall = 0;
     const bool trace = std::getenv("FASTPNR_TRACE") != nullptr;
     if (trace) fprintf(stderr, "gr pattern overflow %ld\n", best);
+    progress::log("global routing: %d x %d gcells, %d nets; pattern pass overflow %ld", G.gx, G.gy, res.routed_nets, best);
     for (int it = 1; it <= opt.max_iterations && best > 0; ++it) {
         res.iterations = it;
         std::vector<char> over(NE, 0);
@@ -461,11 +472,13 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
         }
         long o = totalOverflow();
         if (trace) fprintf(stderr, "gr iter %d victims %zu overflow %ld\n", it, victims.size(), o);
+        progress::log("global routing: round %d/%d, %zu nets rerouted, overflow %ld", it, opt.max_iterations, victims.size(), o);
         if (o < best) { best = o; stall = 0; }
         else if (++stall >= 10) break;
     }
     res.overflow_2d = totalOverflow();
     res.ms_negotiation = msSince(t2);
+    progress::log("global routing: assigning layers (overflow %ld after %d rounds)", res.overflow_2d, res.iterations);
 
     // ------------------------------------------------ layer assignment
     auto t3 = std::chrono::steady_clock::now();

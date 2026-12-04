@@ -18,7 +18,8 @@ cp "$DEF" "$TMP/in.def"
 TOP=$(awk '/^DESIGN /{print $2; exit}' "$DEF")
 SRAMS=$( (grep -oE 'RM_IHPSG13_[A-Za-z0-9_]+' "$DEF" || true) | sort -u | tr '\n' ' ')
 
-# Schematic: the DEF's connectivity, one subcircuit call per cell (fillers have no devices)
+# Schematic: the DEF's connectivity, one subcircuit call per cell (fillers have no devices;
+# decap cells do, so they stay)
 python3 - "$DEF" "$REF" "$TMP/top.cdl" "$SRAMS" <<'PY'
 import re, sys
 def_path, ref, out_path, srams = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
@@ -42,18 +43,24 @@ def section(name):
     m = re.search(r'\n%s \d+ ;(.*?)\nEND %s' % (name, name), text, re.S)
     return m.group(1) if m else ''
 comps = re.findall(r'-\s+(\S+)\s+(\S+)', section('COMPONENTS'))
+# Supply net names (VDD/VSS, or VPWR/VGND for a Tiny Tapeout tile) from SPECIALNETS
+PWR, GND = 'VDD', 'VSS'
+for name, use in re.findall(r'-\s+(\S+)[^;]*?\+\s+USE\s+(POWER|GROUND)', section('SPECIALNETS')):
+    if use == 'POWER': PWR = name
+    else: GND = name
 conn = {}   # (instance, pin) -> net
 ports = []
 pins_on = {}   # net -> the top-level pins on it
 for stmt in section('PINS').split(';'):
     m = re.search(r'-\s+(\S+)\s+\+\s+NET\s+(\S+)', stmt)
-    if m and m.group(1) not in ('VDD', 'VSS'):
+    if m and m.group(1) not in (PWR, GND):
         ports.append(m.group(2))
         pins_on.setdefault(m.group(2), []).append(m.group(1))
-# A net with several top-level pins (an input wired straight to an output, `assign y = a`):
-# the extracted layout names it after all its labels, sorted and joined by commas, so the
-# schematic does the same (LVS then still checks that those pins share one net)
-alias = {n: ','.join(sorted(p)) for n, p in pins_on.items() if len(p) > 1}
+# The extracted layout names a net after the labels of its top-level pins (several: sorted and
+# joined by commas, as for an input wired straight to an output), so the schematic does the same.
+# That also covers an output port whose net is named after something else (a tie cell's net,
+# `tie_hi_net0` for uio_oe[0])
+alias = {n: ','.join(sorted(p)) for n, p in pins_on.items()}
 for stmt in section('NETS').split(';'):
     m = re.match(r'\s*-\s+(\S+)', stmt)
     if not m: continue
@@ -66,14 +73,17 @@ with open(out_path, 'w') as f:
     # KLayout's SPICE reader stops a path at '-': the CDLs are copied next to the schematic
     for path in cdls: f.write('.INCLUDE %s\n' % path.split('/')[-1])
     for m, pins in blackbox.items(): f.write('.SUBCKT %s %s\n.ENDS\n' % (m, ' '.join(pins)))
-    uniq = list(dict.fromkeys(ports))
-    f.write('.SUBCKT %s %s VDD VSS\n' % (re.search(r'DESIGN (\S+)', text).group(1), ' '.join(spice(p) for p in uniq)))
+    # A pin whose net reaches no cell (an unused input) has no devices behind it, and the
+    # extraction drops it: it is left out of the schematic's ports as well
+    used = set(conn.values())
+    uniq = [p for p in dict.fromkeys(ports) if p in used]
+    f.write('.SUBCKT %s %s %s %s\n' % (re.search(r'DESIGN (\S+)', text).group(1), ' '.join(spice(p) for p in uniq), PWR, GND))
     for inst, master in comps:
-        if master not in order or 'fill' in master or 'decap' in master: continue
+        if master not in order or 'fill' in master: continue   # decap cells have devices (MOS capacitors)
         nets = []
         for pin in order[master]:
-            if pin in ('VDD', 'VDD!', 'VDDARRAY!'): nets.append('VDD'); continue   # SRAM supplies join the grid
-            if pin in ('VSS', 'VSS!'): nets.append('VSS'); continue
+            if pin in ('VDD', 'VDD!', 'VDDARRAY!'): nets.append(PWR); continue   # SRAM supplies join the grid
+            if pin in ('VSS', 'VSS!'): nets.append(GND); continue
             n = conn.get((inst, pin)) or conn.get((inst, pin.replace('<', '[').replace('>', ']')))   # CDL buses use <k>
             if n is None: unc += 1; n = 'unconnected_%d' % unc
             nets.append(spice(n))

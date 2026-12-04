@@ -38,6 +38,11 @@ struct LefLayer {
     double cap_per_area = 0;             // pF/um^2
     double edge_cap = 0;                 // pF/um
     int routing_index = -1;              // 0 for the lowest routing layer, -1 for others
+    // Antenna rules (OXIDE1): metal area / gate area limits, cumulative over the layers up to this
+    // one (routing) or for this layer alone (cuts); the diffusion-area tables raise the limit once a
+    // driver's diffusion is connected: (diffusion um^2, ratio) points, linear in between
+    double antenna_cum_ratio = 0, antenna_ratio = 0;
+    std::vector<std::pair<double, double>> antenna_cum_diff, antenna_diff;
 
     Dbu prefPitch() const { return horizontal ? pitch_y : pitch_x; }
     Dbu prefOffset() const { return horizontal ? offset_y : offset_x; }
@@ -66,6 +71,8 @@ struct LefPin {
     PinDir dir = PinDir::INPUT;
     PinUse use = PinUse::SIGNAL;
     std::vector<LefShape> shapes;   // all PORT shapes, relative to the macro's origin
+    double antenna_gate_area = 0;   // um^2 of gate oxide behind the pin (inputs)
+    double antenna_diff_area = 0;   // um^2 of diffusion on the pin (outputs, diodes)
     bool isSupply() const { return use == PinUse::POWER || use == PinUse::GROUND; }
 };
 

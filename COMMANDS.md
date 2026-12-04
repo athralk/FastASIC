@@ -1,0 +1,382 @@
+# FastASIC command reference
+
+Every command, option and helper script in this repository, with what it does and when to use it. It is meant for developers and for coding agents driving the flow. Setup is in the [README](README.md). How each step works inside is in [`src/`](src/README.md).
+
+All commands are run from the repository root after `make`.
+
+## Contents
+
+- [The three programs](#the-three-programs)
+- [Recipes: whole flows](#recipes-whole-flows)
+- [FastASIC: synthesis and equivalence](#fastasic-synthesis-and-equivalence)
+- [lsta: timing, clock tree, hold repair](#lsta-timing-clock-tree-hold-repair)
+- [fastpnr: floorplan, placement, routing](#fastpnr-floorplan-placement-routing)
+- [Sign-off scripts (KLayout, OpenROAD)](#sign-off-scripts-klayout-openroad)
+- [Comparison and benchmark scripts](#comparison-and-benchmark-scripts)
+- [Tests](#tests)
+- [Environment variables](#environment-variables)
+- [Exit codes](#exit-codes)
+- [Things to know](#things-to-know)
+
+## The three programs
+
+| Program | Job | Input | Main output |
+|---|---|---|---|
+| `./FastASIC` | synthesis, SRAM inference, equivalence checking | RTL Verilog | gate-level netlist of sg13cmos5l cells |
+| `./lsta` | static timing, clock tree, hold repair | gate-level netlist (+ SDC, SPEF) | timing report, repaired netlist |
+| `./fastpnr` | floorplan, placement, global and detailed routing, antenna repair, extraction | gate-level netlist | routed DEF, SPEF, LEF abstract, final netlist |
+
+Run any of them with no arguments to print its options.
+
+## Recipes: whole flows
+
+### RTL to a routed, checked layout
+
+```bash
+./FastASIC -q --map delay -o cells.v design.v
+```
+
+```bash
+./lsta -corner slow -sdc design.sdc cells.v
+```
+
+```bash
+./fastpnr -droute -o design.def -spef design.spef -netlist-out final.v cells.v
+```
+
+```bash
+./lsta -corner slow -sdc design.sdc -spef design.spef final.v
+```
+
+```bash
+./lsta -corner fast -sdc design.sdc -spef design.spef final.v
+```
+
+```bash
+tools/drc_klayout.sh design.def
+```
+
+```bash
+tools/lvs_klayout.sh design.def
+```
+
+```bash
+tools/gds_klayout.sh design.def
+```
+
+1. Synthesis maps the RTL onto cells and proves the result equal to the RTL.
+2. Timing before layout (no wires yet).
+3. Place and route. `-netlist-out` writes the netlist as it is in the layout, with tie cells and antenna diodes. Time that netlist, not `cells.v`.
+4. Setup after routing, at the slow corner.
+5. Hold after routing, at the fast corner.
+6. Design-rule check with IHP's KLayout deck (docker).
+7. Layout against schematic with IHP's KLayout deck (docker).
+8. GDS and pictures of the layout (docker).
+
+### A Tiny Tapeout tile
+
+The top module must be named `tt_um_*` and have exactly the Tiny Tapeout ports (`clk`, `rst_n`, `ena`, `ui_in`, `uo_out`, `uio_in`, `uio_out`, `uio_oe`). The template DEF gives the die, rows, tracks and pin positions. Copies for 1x1 and 6x2 are in `bench/tt/`. The rest are in tt-support-tools under `tech/ihp-sg13cmos5l/def/tt_block_<tile>_pgvdd.def`.
+
+```bash
+./FastASIC -q --map area --buffer-nets -o cells.v tt_um_example.v
+```
+
+```bash
+./fastpnr -tt-def bench/tt/tt_block_1x1_pgvdd.def -droute -o tile.def -lef-out tile.lef -spef tile.spef -netlist-out tile.v cells.v
+```
+
+What `-tt-def` changes:
+- Metal4 VPWR/VGND power stripes, the way Tiny Tapeout's grid has them. There is no TopMetal1, because the tile may not use it.
+- Decap cells fill the gaps.
+- SRAM macros are placed by connectivity. They go on the bottom edge with pins up, or on the top edge with pins down, clear of the I/O pins. Up to 4 layouts, netlist order included, each get a real global placement, and the shortest wire wins. Power straps lie on the macros' own power columns.
+- The summary prints one `Macro` line per SRAM: instance, macro, lower-left corner in µm and orientation. Copy these into LibreLane's `MACROS` config so both flows use the same placement.
+
+Then:
+- time `tile.v` with `tile.spef` at the slow and fast corners
+- run the DRC and LVS scripts on `tile.def`
+
+Run `tests/cosim.sh` with `COSIM_NETLIST=tile.v` to simulate the final netlist against the RTL (see [Tests](#tests)).
+
+### Repair hold
+
+```bash
+./lsta -corner fast -sdc design.sdc -fix-hold -write cells_hold.v cells.v
+```
+
+This puts `dlygate4sd3_1` delay cells in front of the flip-flop inputs that fail hold. It takes out any cell that would make setup fail. After routing, add `-spef design.spef` and give it the `-netlist-out` netlist. Place and route the repaired netlist again.
+
+### Check that two designs do the same thing
+
+```bash
+./FastASIC --equiv first.v second.v
+```
+
+It exits with 0 if they are equivalent and 1 if not, and prints an input on which they differ. The designs' registers must have the same names.
+
+## FastASIC: synthesis and equivalence
+
+```
+./FastASIC [options] design.v
+./FastASIC [--equiv-method sat|sim] --equiv first.v second.v
+```
+
+Without `--map`, FastASIC stops at a NAND + inverter netlist. That is useful for checking the front end, but it is not something you can place. **Use `--map` for real cells.**
+
+### Input
+
+| Option | Meaning |
+|---|---|
+| `--top MODULE` | top module. Default: the module that no other module instantiates. |
+| `-DNAME` or `-DNAME=value` | preprocessor define (repeatable) |
+| `-I DIR` | `` `include `` search directory (repeatable) |
+| `--macro-lib FILE` | Liberty file of a hard macro you instantiate. PDK SRAMs (`RM_IHPSG13_*`) are found by name without this. |
+| `--no-sram-infer` | keep `reg` arrays as flip-flops. By default, large memories with a registered read become IHP SRAM macros. |
+
+### Mapping onto cells
+
+| Option | Meaning |
+|---|---|
+| `--map area` | smallest area. No buffering unless you add `--buffer-nets`. |
+| `--map delay` | fastest. Turns buffering on and uses Sklansky adders. |
+| `--buffer-nets` | build the clock tree (fanout 24, `buf_4`), buffer nets with fanout over 16, and add hold buffers. On by default with `--map delay`. |
+| `--no-buffer` | turn the buffering above off, even with `--map delay` |
+| `--mapper cut` | default: cut enumeration with Boolean matching |
+| `--mapper tree` | older tree covering |
+| `--adder ripple`, `brent-kung`, `sklansky` or `kogge-stone` | adder and comparator structure. Default: `ripple`, or `sklansky` with `--map delay`. |
+| `--lib FILE` | standard-cell Liberty file. Default: IHP sg13cmos5l at `--corner`. |
+| `--corner typ`, `fast` or `slow` | library corner for mapping and timing. Default: `typ`. |
+| `-o FILE` | write the netlist as structural Verilog. With `--map` these are cells, otherwise NAND + inverter. |
+
+### Checks and output
+
+| Option | Meaning |
+|---|---|
+| `-q`, `--quiet` | print counts and checks only, not the gate trees. **Almost always wanted.** |
+| `--equiv-method sat` | default: a SAT proof that every step kept the logic |
+| `--equiv-method sim` | random simulation: exhaustive up to 20 inputs, sampled above that. Not a proof, but it finishes on very large multipliers. |
+| `--equiv-method none` | skip the internal checks (fastest, for quick iteration) |
+| `--equiv` | compare two designs instead of synthesizing one |
+
+### Quick timing inside FastASIC
+
+`lsta` is the full timer. These options give a first look straight after synthesis.
+
+| Option | Meaning |
+|---|---|
+| `--sta` | time the result |
+| `--delay-model nldm` | Liberty tables on the mapped cells. Use this one. |
+| `--delay-model rc` | a simple R·C model on the NAND netlist (default) |
+| `--delay-model unit` | every gate costs 1 |
+| `--sdc FILE` | constraints for `nldm` |
+| `--period PS` | clock period when there is no SDC. Default: 10000. |
+| `--input-delay PS` | input arrival after the clock edge, when there is no SDC. Default: 0. |
+| `--output-delay PS` | output required before the next edge, when there is no SDC. Default: 0. |
+| `--load FF` | load on every output, when there is no SDC. Default: 6. |
+
+Example:
+
+```bash
+./FastASIC -q --map delay --sta --delay-model nldm --sdc design.sdc -o cells.v design.v
+```
+
+## lsta: timing, clock tree, hold repair
+
+```
+./lsta [options] netlist.v
+```
+
+It reads any flat gate-level netlist: FastASIC's, Yosys's or OpenLane's.
+
+| Option | Meaning |
+|---|---|
+| `-corner typ`, `fast` or `slow` | IHP cell library for that corner, plus the same corner's library of every PDK SRAM in the netlist. Default: `typ`. Use `slow` for setup and `fast` for hold. |
+| `-lib FILE` | a Liberty file (repeatable). Replaces the automatic libraries entirely. |
+| `-sdc FILE` | constraints. Without one, lsta puts a clock on the port `clk`, `clock` or `CLK` (or a virtual clock if there is none). Delays are 0, the load is 6 fF and inputs are driven by `buf_4`. |
+| `-period PS` | clock period when there is no SDC. Default: 10000. |
+| `-spef FILE` | wire parasitics after routing (from `fastpnr -spef` or OpenRCX) |
+| `-paths N` | worst paths to print. Default: 1. |
+| `-q` | summary only, no path reports |
+| `-endpoints FILE` | write the slack of every endpoint, one per line |
+| `-cts BUF` | build a balanced clock tree of cell `BUF` (for example `sg13cmos5l_buf_8`) before timing |
+| `-cts_fanout N` | maximum sinks per clock buffer. Default: 8. |
+| `-fix-hold` | hold repair (see [Repair hold](#repair-hold)) |
+| `-hold-margin PS` | hold slack to aim for. Default: 0. |
+| `-hold-cell CELL` | delay cell. Default: `sg13cmos5l_dlygate4sd3_1`. |
+| `-write FILE` | write the netlist after `-cts` and/or `-fix-hold` |
+
+The report gives the following:
+- worst and total negative slack for setup and hold
+- the worst paths, in OpenSTA's format
+- the fastest clock the design can run at
+- load times
+
+## fastpnr: floorplan, placement, routing
+
+```
+./fastpnr [options] netlist.v
+```
+
+By default, `fastpnr` floorplans, places and globally routes. Add `-droute` for real wires. The LEFs (IHP tech + cells, plus every SRAM the netlist uses) and LibreLane's `tracks.info` are found in the PDK automatically.
+
+### Outputs
+
+| Option | Meaning |
+|---|---|
+| `-o FILE` | DEF: the floorplan and placement, plus wires and vias with `-droute` |
+| `-netlist-out FILE` | the final netlist, including the tie cells and antenna diodes it added. Use this one for timing, simulation and LVS. |
+| `-spef FILE` | RC parasitics after routing (needs `-droute`) |
+| `-lef-out FILE` | the block's LEF abstract: size, pins and obstructions |
+| `-guide FILE` | global route guides, in OpenROAD format |
+| `-q` | no summary and no live log |
+
+**Live log.** While it runs, `fastpnr` prints one timestamped line to stderr for each stage, each global and detailed routing round, and each antenna repair. During a long pass it also prints a line every 3 seconds. You can follow a long run while it happens:
+
+```
+[    0.6 s] global routing: round 4/60, 11 nets rerouted, overflow 0
+[    5.8 s] detailed routing: first pass done, 7512 conflicts to negotiate away
+[    8.0 s] detailed routing: round 1/80, 2950 nets rerouted, 1135 conflicts left
+[   10.7 s] antenna: repair 1 of 5, 8 diodes added; routing again
+```
+
+If the conflicts stop falling from round to round, routing is stuck. To keep the log in a file and still watch it, run `./fastpnr ... 2> route.log` in one terminal and `tail -f route.log` in another.
+
+### Floorplan
+
+| Option | Meaning |
+|---|---|
+| `-tt-def FILE` | a Tiny Tapeout tile from its template DEF (see [A Tiny Tapeout tile](#a-tiny-tapeout-tile)). Overrides the size options below. |
+| `-macros-in-order` | on a `-tt-def` tile, put the macros side by side in netlist order instead of choosing their places by connectivity |
+| `-util U` | cell utilisation from 0 to 1. Default: 0.5. |
+| `-aspect A` | core height divided by width. Default: 1. |
+| `-die W H` | fixed die size in µm. Overrides `-util`. |
+| `-margin UM` | space from the die edge to the core. Default: 10. |
+| `-halo UM` | free space around each macro. Default: 10. |
+| `-tracks FILE` | routing track file. Default: LibreLane's for sg13cmos5l. |
+| `-lef FILE` | LEF file (repeatable). Replaces the automatic LEFs. |
+
+### Power grid
+
+| Option | Meaning |
+|---|---|
+| `-strap-pitch UM` | pitch of the vertical Metal4 straps. Default: 75. |
+| `-top-pitch UM` | pitch of the horizontal TopMetal1 straps. Default: 75. |
+| `-no-top-straps` | no TopMetal1. The Metal4 straps join the rails on their own. |
+| `-pdn-names P G` | supply net names. Default: `VDD VSS`. `-tt-def` uses `VPWR VGND`. |
+| `-no-pdn` | no power grid |
+| `-decap` | fill gaps with decap cells first, then filler cells (on with `-tt-def`) |
+
+### Placement
+
+| Option | Meaning |
+|---|---|
+| `-density D` | target placement density from 0 to 1. Default: 0.6. |
+| `-no-detailed` | skip detailed placement (cell swaps after legalisation) |
+| `-no-place` | floorplan only, with cells left unplaced |
+
+### Routing
+
+| Option | Meaning |
+|---|---|
+| `-droute` | detailed routing: every wire and via. Antenna check and diode repair follow, for up to 5 rounds. |
+| `-no-antenna` | skip the antenna check and repair |
+| `-no-route` | stop after placement |
+| `-layers L1 L2` | signal layers. Default: `Metal2 Metal4`. |
+| `-adjust A` | share of tracks the global router leaves for detailed routing. Default: 0.3. |
+| `-gcell N` | global-routing cell size in tracks. Default: 15. |
+| `-j N` | detailed-routing threads. Default: 1. More threads do not help on current designs: they cost more memory and save no time. |
+
+### Reading the summary
+
+- **`Detailed ... 0 conflicts, 0 unconnected nets`** is what you need. A conflict is a short or a spacing error. An unconnected net is an open.
+- **`min-area fixes N (M left)`** is a pessimistic count. Layouts with thousands "left" have passed IHP's DRC with 0 violations. The DRC script has the final word.
+- **`Antenna ... 0 left`** means every gate passes the antenna rule.
+- **`Check failed: ...`** lines on stderr, with exit code 1, mean the layout is not clean.
+
+## Sign-off scripts (KLayout, OpenROAD)
+
+These need docker with `ghcr.io/efabless/openlane2:2.3.10`. LVS also needs `ghcr.io/librelane/librelane:3.1.0.dev3`.
+
+| Command | What it does |
+|---|---|
+| `tools/drc_klayout.sh routed.def` | Builds the GDS with the real cell and SRAM layouts and runs IHP's KLayout DRC deck. Prints the violations per rule. Metal density is listed separately (no metal fill yet). On a big tile, set `DRC_MODE=tiling DRC_THREADS=4` to use less memory. `DRC_KEEP=dir` keeps the report and GDS. It takes 15–30 minutes on an 8x4 tile. |
+| `tools/lvs_klayout.sh routed.def` | IHP's KLayout LVS deck. A match means there are no opens or shorts. SRAMs are black boxes. `LVS_KEEP=dir` keeps the files. |
+| `tools/gds_klayout.sh routed.def [out_dir] [--gui]` | Writes `<name>.gds`, a picture of the whole chip and a close-up. `--gui` opens KLayout instead (WSLg or an X display). |
+| `tools/timing_openroad.sh routed.def PERIOD_NS [typ\|fast\|slow]` | Extracts with OpenRCX (IHP rules) and times with OpenSTA, as an independent judge. It uses a virtual clock unless you pass `SDC=file`. `KEEP=dir` keeps the log and SPEF. |
+| `tools/check_def_openroad.sh floorplan.def [density]` | OpenROAD reads the DEF, places it, and checks the placement, power grid and global routing. |
+
+## Comparison and benchmark scripts
+
+These scripts produce the numbers in the README. Most need yosys and/or docker.
+
+| Command | Compares |
+|---|---|
+| `tools/benchmark_flow.sh design.v [--map area\|delay] [--period NS] [--top M] [--name N] [--equiv sat\|sim] [--threads N]` | The whole flow against Yosys + ABC and OpenROAD: time, area, DRC, LVS, wire, vias, timing. Output goes to `runs/NAME/`. OpenROAD's routing is reused while the netlist and placement are unchanged. |
+| `tools/bench_synth_speed.sh [design.v ...]` | Synthesis time against Yosys + ABC |
+| `tools/compare_synth.sh [design.v ...]` | Synthesis area and delay against Yosys + ABC |
+| `tools/compare_opensta.sh netlist.v constraints.sdc [corner]` | lsta against OpenSTA at every endpoint. `EXTRA_LIBS="sg13cmos5l_sram/lib/X.lib ..."` adds libraries. |
+| `tools/compare_place_openroad.sh cells.v [density]` | Placement wire length and time against OpenROAD |
+| `tools/compare_groute_openroad.sh cells.v [adjustment]` | Global routing against FastRoute |
+| `tools/compare_droute_openroad.sh cells.v` | Detailed routing against TritonRoute, both checked with IHP's DRC. `OPENROAD_THREADS=N` sets OpenROAD's threads. `KEEP=dir` keeps both layouts. `OURS_DEF`/`OURS_LOG` reuse an earlier fastpnr run. |
+| `tools/bench_equiv.sh [timeout_s]` | Equivalence checking against Yosys `sat` and ABC `&cec` |
+| `tools/synth_yosys.sh design.v top out.v [lib]` | Yosys + ABC synthesis onto sg13cmos5l, the reference netlist |
+| `tools/replicate_netlist.py netlist.v N > big.v` | N copies of a netlist, for size tests |
+| `tools/gen_equiv_bench.py [out_dir]` | Generates the design pairs in `bench/equiv/` |
+| `tools/fit_rc_from_liberty.py file.lib cell ...` | Fits the simple R·C delay model to Liberty data |
+
+## Tests
+
+| Command | What it does |
+|---|---|
+| `make test` | The full regression suite (`tests/run_tests.sh`). It takes about 15 minutes. Sections that need yosys, iverilog, the PDK or docker are skipped when those are missing. |
+| `FASTASIC_SLOW=1 make test` | Adds the slow checks (about 4 more minutes) |
+| `FASTASIC_SIGNOFF=1 make test` | Adds IHP DRC and LVS on the routed test layouts (docker) |
+| `FASTASIC_OPENROAD=1 make test` | Adds OpenROAD checks of the floorplans (docker) |
+| `tests/cosim.sh ./FastASIC design.v [vectors] [FastASIC options]` | Simulates the RTL and the netlist with iverilog on the same random inputs and compares every output. SRAMs use the PDK's model. `COSIM_NETLIST=file` checks a given netlist (for example `fastpnr -netlist-out`) instead of synthesizing. `COSIM_MUTATE='sed expr'` breaks the netlist on purpose, to check that the check can fail. |
+| `tests/cosim_sram.sh ./FastASIC design.v` | Same, and it requires that an SRAM was inferred |
+| `tests/yosys_equiv.sh ./FastASIC design.v` | Formal proof against Yosys's reading of the RTL |
+| `tests/lsta_golden.sh ./lsta` | lsta's slack against stored OpenSTA values |
+
+The tests are grouped into folders:
+- `tests/cases`, `seq`, `hier`, `lang`: designs that must synthesize with equivalence intact
+- `errors`: designs that must be rejected with the message in their header
+- `equiv/pass` and `equiv/fail`: pairs for the equivalence checker
+- `sta`: hand-calculated timing
+- `macro` and `infer`: SRAMs
+- `pnr`: physical design
+
+## Environment variables
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `PDK_ROOT` | all | Folder that contains `ihp-sg13cmos5l`. Default: `~/ttsetup/pdk`. |
+| `IVERILOG_DIR` | cosim | Icarus Verilog 12+ for PDK cell models. Default: `~/ttsetup/iverilog/bin`. |
+| `OPENLANE_IMAGE` | docker scripts | Default: `ghcr.io/efabless/openlane2:2.3.10` |
+| `LIBRELANE_IMAGE` | `lvs_klayout.sh` | Default: `ghcr.io/librelane/librelane:3.1.0.dev3` |
+| `OPENROAD_THREADS` | OpenROAD scripts | Default: all cores |
+| `DRC_MODE`, `DRC_THREADS`, `DRC_KEEP` | `drc_klayout.sh` | `deep` (default) or `tiling`; the thread count; a folder for the results |
+| `LVS_KEEP`, `KEEP`, `SDC` | sign-off scripts | Keep files; constraints for `timing_openroad.sh` |
+| `FASTASIC_SLOW`, `FASTASIC_SIGNOFF`, `FASTASIC_OPENROAD` | `make test` | Turn on the extra test sections |
+| `FASTPNR_THREADS`, `FASTPNR_ASTAR_WEIGHT`, `FASTPNR_VIA_COST`, `FASTPNR_WRONG_WAY`, `FASTPNR_OTHER_LAYER`, `FASTPNR_ACCESS_PENALTY`, `FASTPNR_TOP_VIA` | `fastpnr` | Detailed-router tuning, for experiments only. The defaults are the tested ones. |
+| `FASTPNR_WORKSPACE_MB` | `fastpnr` | Memory the detailed-routing threads may use, in MB. Default: 1536, or half the free memory if that is less. Each thread needs about 14 bytes per grid node, so `-j` is capped to fit. |
+| `FASTPNR_ANTENNA_SCALE` | `fastpnr` | Scales the antenna limits (for example 0.2 to force repairs in a test) |
+| `FASTPNR_TRACE` | `fastpnr` | Debug output: pin access per cell type, search statistics per round, and dumps of nets that fail. It is very verbose. The live log is the normal way to follow a run. |
+
+## Exit codes
+
+| Program | 0 | 1 | 2 |
+|---|---|---|---|
+| `FastASIC` | success, all checks pass | designs not equivalent, or a synthesis step failed its check | bad options or a Verilog error |
+| `lsta` | report written (even with negative slack) | | bad options or input error |
+| `fastpnr` | layout clean | a check failed (conflicts, opens, antenna, placement) or an error | bad options |
+
+`lsta` exits with 0 even when timing fails. Read `-endpoints` or the WNS lines to check the timing.
+
+## Things to know
+
+- **Use `-q`** with FastASIC. Without it, FastASIC prints every gate tree.
+- **`--map area` does not buffer.** There is no clock tree, no fanout buffering and no hold buffering. On a design with hundreds of flip-flops, this makes routing much slower and hold fail. Add `--buffer-nets`, or use `--map delay`.
+- **Time the netlist from `fastpnr -netlist-out`** after routing. `cells.v` lacks the tie cells and diodes, so the names do not match the SPEF.
+- **Setup at `-corner slow`, hold at `-corner fast`**, always with your SDC.
+- **SRAMs:** synthesis infers them from `reg` arrays with a registered read. `fastpnr` and `lsta` find their LEF and Liberty files by name. LVS treats them as black boxes.
+- **Long runs:** keep the outputs of anything over 10 minutes in `runs/`. That folder is ignored by git.
+- **Not done yet:** timing-driven routing, metal fill, hold repair inside `fastpnr`, and FastASIC's own DRC.

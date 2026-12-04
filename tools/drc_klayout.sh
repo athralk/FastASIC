@@ -5,6 +5,7 @@
 # need metal fill, which no flow step adds yet.
 #
 # usage: tools/drc_klayout.sh <routed.def>
+#        DRC_MODE=tiling DRC_THREADS=4 for a large layout (deep mode can run out of memory)
 set -euo pipefail
 
 DEF=$(realpath "$1")
@@ -35,9 +36,13 @@ layout = pya.Layout()
 layout.read('/w/in.def', opt)
 layout.write('/w/out.gds')
 EOF
+# deep (hierarchical, the default) or tiling (500 um tiles on DRC_THREADS threads: far less
+# memory on a large tile, such as a Tiny Tapeout 8x4)
+MODE=${DRC_MODE:-deep}
+THREADS=${DRC_THREADS:-$(nproc)}
 docker run --rm -v "$TMP:/w" -v "$PDK_DIR:/pdk:ro" "$IMAGE" bash -c "
   klayout -b -r /w/def2gds.py > /w/convert.log 2>&1 &&
-  klayout -b -r /pdk/ihp-sg13cmos5l/libs.tech/klayout/tech/drc/ihp-sg13cmos5l.drc -rd input=/w/out.gds -rd topcell=$TOP -rd report=/w/drc.lyrdb -rd run_mode=deep > /w/drc.log 2>&1" || {
+  klayout -b -r /pdk/ihp-sg13cmos5l/libs.tech/klayout/tech/drc/ihp-sg13cmos5l.drc -rd input=/w/out.gds -rd topcell=$TOP -rd report=/w/drc.lyrdb -rd run_mode=$MODE -rd threads=$THREADS > /w/drc.log 2>&1" || {
     tail -20 "$TMP/convert.log" "$TMP/drc.log" 2>/dev/null; exit 2; }
 [ -n "${DRC_KEEP:-}" ] && cp "$TMP/drc.lyrdb" "$TMP/out.gds" "$DRC_KEEP"/
 python3 - "$TMP/drc.lyrdb" <<'PY'
