@@ -82,27 +82,28 @@ void writeDef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, con
     out << "END COMPONENTS\n\n";
 
     // Power pins on the top-layer straps of each supply net, so the grid has named ports: one short
-    // pin on the first strap, or (a block's abstract, power_pin_per_strap) every strap whole as a port
+    // pin on the first strap, or (a Tiny Tapeout tile, or a block's abstract) every strap whole as a port
+    bool per_strap = fp.tt_tile || fp.power_pin_per_strap;
     std::vector<std::vector<const FpSpecialWire*>> power_pin(2);
     int top_layer = -1;
     for (const FpSpecialWire& w : fp.special) if (w.via < 0) top_layer = std::max(top_layer, w.layer);
     for (const FpSpecialWire& w : fp.special) {
-        if (w.via < 0 && w.layer == top_layer && (fp.power_pin_per_strap || power_pin[w.net].empty())) power_pin[w.net].push_back(&w);
+        if (w.via < 0 && w.layer == top_layer && (per_strap || power_pin[w.net].empty())) power_pin[w.net].push_back(&w);
     }
     size_t npower = !power_pin[0].empty() + !power_pin[1].empty();
     out << "PINS " << fp.pins.size() + npower << " ;\n";
     for (int net = 0; net < 2; ++net) {
         if (power_pin[net].empty()) continue;
-        out << "  - " << defName(fp.power_names[net]) << " + NET " << defName(fp.power_names[net]) << " + SPECIAL + DIRECTION INOUT + USE "
+        out << "  - " << defName(fp.supplies[net]) << " + NET " << defName(fp.supplies[net]) << " + SPECIAL + DIRECTION INOUT + USE "
             << (net == 0 ? "POWER" : "GROUND");
         for (const FpSpecialWire* w : power_pin[net]) {
             Dbu full = std::max(std::llabs(w->x1 - w->x0), std::llabs(w->y1 - w->y0));
-            Dbu len = fp.power_pin_per_strap ? full : std::min<Dbu>(full, 10 * w->width);
+            Dbu len = per_strap ? full : std::min<Dbu>(full, 10 * w->width);
             bool hor = w->y0 == w->y1;
             Dbu cx = hor ? std::min(w->x0, w->x1) + len / 2 : w->x0, cy = hor ? w->y0 : std::min(w->y0, w->y1) + len / 2;
             Dbu hx = hor ? len / 2 : w->width / 2, hy = hor ? w->width / 2 : len / 2;
             out << "\n    + PORT + LAYER " << lef.layers[w->layer].name << " ( " << -hx << " " << -hy << " ) ( " << hx << " " << hy << " )"
-                << " + FIXED ( " << cx << " " << cy << " ) N";
+                << "\n    + FIXED ( " << cx << " " << cy << " ) N";
         }
         out << " ;\n";
     }
@@ -112,7 +113,7 @@ void writeDef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, con
             << " + USE SIGNAL\n"
             << "    + PORT + LAYER " << lef.layers[p.layer].name << " ( " << p.shape.x0 << " " << p.shape.y0 << " ) ( " << p.shape.x1 << " " << p.shape.y1
             << " )\n"
-            << "    + PLACED ( " << p.x << " " << p.y << " ) N ;\n";
+            << (fp.tt_tile ? "    + FIXED ( " : "    + PLACED ( ") << p.x << " " << p.y << " ) N ;\n";
     }
     out << "END PINS\n\n";
 
@@ -131,7 +132,7 @@ void writeDef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, con
     }
     out << "SPECIALNETS 2 ;\n";
     for (int net = 0; net < 2; ++net) {
-        out << "  - " << defName(fp.power_names[net]);
+        out << "  - " << defName(fp.supplies[net]);
         for (const auto& name : supply_pins[net]) out << " ( * " << defName(name) << " )";
         out << " + USE " << (net == 0 ? "POWER" : "GROUND");
         bool first = true;
@@ -284,10 +285,10 @@ void writeLefAbstract(std::ostream& out, const Floorplan& fp, const CellNetlist&
         << "  SIZE " << um(fp.die.width()) << " BY " << um(fp.die.height()) << " ;\n";
     for (int net = 0; net < 2; ++net) {
         if (supply[net].empty()) continue;
-        out << "  PIN " << fp.power_names[net] << "\n    DIRECTION INOUT ;\n    USE " << (net == 0 ? "POWER" : "GROUND") << " ;\n";
+        out << "  PIN " << fp.supplies[net] << "\n    DIRECTION INOUT ;\n    USE " << (net == 0 ? "POWER" : "GROUND") << " ;\n";
         for (const Rect& r : supply[net])
             out << "    PORT\n      LAYER " << lef.layers[strap_layer].name << " ;\n        " << rect(r) << "\n    END\n";
-        out << "  END " << fp.power_names[net] << "\n";
+        out << "  END " << fp.supplies[net] << "\n";
     }
     for (const FpPin& p : fp.pins) {
         const auto& pb = nl.port_bits[p.port_bit];

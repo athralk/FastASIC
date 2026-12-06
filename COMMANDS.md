@@ -245,6 +245,7 @@ If the conflicts stop falling from round to round, routing is stuck. To keep the
 | Option | Meaning |
 |---|---|
 | `-tt-def FILE` | a Tiny Tapeout tile from its template DEF (see [A Tiny Tapeout tile](#a-tiny-tapeout-tile)). Overrides the size options below. |
+| `-tt-template DEF` | a standard-cell-only Tiny Tapeout tile: die, signal pins and supply names from the tile's interface DEF, Metal4 power stripes only. Needs routing at or below Metal4. Rejects macros (use `-tt-def` for SRAMs). |
 | `-macros-in-order` | on a `-tt-def` tile, put the macros side by side in netlist order instead of choosing their places by connectivity |
 | `-util U` | cell utilisation from 0 to 1. Default: 0.5. |
 | `-aspect A` | core height divided by width. Default: 1. |
