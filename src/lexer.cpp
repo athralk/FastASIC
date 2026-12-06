@@ -66,6 +66,30 @@ void VerilogLexer::skipDirective() {
 }
 
 // Numeric literals: 42, 8'hFF, 4'b10_10, 'd7, ... (the parser works out their value and width)
+// "text": the characters, with \n \t \\ \" and \ddd (octal) escapes decoded
+Token VerilogLexer::lexString() {
+    size_t start_line = line;
+    advance();   // opening quote
+    std::string text;
+    while (true) {
+        if (pos >= src.size() || peek() == '\n') {
+            throw std::runtime_error("line " + std::to_string(start_line) + ": string literal is not closed on its line");
+        }
+        char c = advance();
+        if (c == '"') break;
+        if (c != '\\') { text += c; continue; }
+        char e = advance();
+        if (e == 'n') text += '\n';
+        else if (e == 't') text += '\t';
+        else if (e >= '0' && e <= '7') {
+            int v = e - '0';
+            for (int k = 0; k < 2 && peek() >= '0' && peek() <= '7'; ++k) v = v * 8 + (advance() - '0');
+            text += static_cast<char>(v & 0xFF);
+        } else text += e;   // \\ \" and anything else: the character itself
+    }
+    return {TokenType::STRING, text, start_line};
+}
+
 Token VerilogLexer::lexNumber() {
     size_t start = pos;
     while (isDigit(peek()) || peek() == '_') advance();
@@ -118,6 +142,11 @@ std::vector<Token> VerilogLexer::tokenize() {
 
         if (isDigit(c) || (c == '\'' && (isBaseChar(peek(1)) || peek(1) == 's' || peek(1) == 'S'))) {
             tokens.push_back(lexNumber());
+            continue;
+        }
+
+        if (c == '"') {
+            tokens.push_back(lexString());
             continue;
         }
 

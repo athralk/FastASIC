@@ -15,6 +15,7 @@ bool isSymbol(const Token& token, const std::string& symbol) {
 }
 
 std::string describe(const Token& token) {
+    if (token.type == TokenType::STRING) return "string \"" + token.value + "\"";
     return token.type == TokenType::END_OF_FILE ? "end of file" : "'" + token.value + "'";
 }
 
@@ -512,6 +513,20 @@ ExprPtr VerilogParser::parsePrimary() {
     if (t.type == TokenType::NUMBER) {
         advance();
         return parseNumber(t);
+    }
+
+    // "AB": an unsigned constant of 8 bits per character, the first character most significant
+    // ("" is one zero byte)
+    if (t.type == TokenType::STRING) {
+        advance();
+        auto node = makeExpr(ExprKind::NUMBER, t);
+        const std::string& s = t.value;
+        for (size_t i = s.size(); i-- > 0;) {
+            unsigned char ch = static_cast<unsigned char>(s[i]);
+            for (int k = 0; k < 8; ++k) node->bits.push_back((ch >> k) & 1);
+        }
+        if (node->bits.empty()) node->bits.assign(8, false);
+        return node;
     }
 
     errorAt(t, "expected an expression but found " + describe(t));

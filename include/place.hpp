@@ -13,6 +13,7 @@ struct PlaceOptions {
     double stop_gap = 0.08;        // stop when (upper - lower bound HPWL) / upper is below this
     int max_net_degree = 100;      // larger nets (clocks, resets) are ignored by global placement
     bool detailed = true;
+    bool global_only = false;      // stop after global placement: cells get unlegalised positions (macro planning)
     int detailed_passes = 6;
 };
 

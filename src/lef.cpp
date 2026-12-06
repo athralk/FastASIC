@@ -163,11 +163,26 @@ private:
         while (true) {
             std::string k = upper(next());
             if (k == "END") { expectEnd(name); break; }
-            if (k == "PROPERTY" || k == "ANTENNACUMDIFFAREARATIO" || k == "ANTENNADIFFAREARATIO") {
+            if (k == "PROPERTY") {
                 endStatement();
                 continue;
             }
             std::vector<std::string> st = statement();
+            if (k == "ANTENNACUMAREARATIO" && !st.empty()) { L.antenna_cum_ratio = num(st, 0); continue; }
+            if (k == "ANTENNAAREARATIO" && !st.empty()) { L.antenna_ratio = num(st, 0); continue; }
+            if (k == "ANTENNACUMDIFFAREARATIO" || k == "ANTENNADIFFAREARATIO") {
+                // a single ratio, or PWL ( ( d0 r0 ) ( d1 r1 ) ... )
+                auto& table = k == "ANTENNACUMDIFFAREARATIO" ? L.antenna_cum_diff : L.antenna_diff;
+                std::vector<double> v;
+                for (const std::string& t : st) {
+                    std::string c;
+                    for (char ch : t) if (ch != '(' && ch != ')') c += ch;
+                    if (!c.empty() && upper(c) != "PWL") v.push_back(std::stod(c));
+                }
+                if (v.size() == 1) table = {{0.0, v[0]}};
+                for (size_t q = 0; q + 1 < v.size(); q += 2) table.push_back({v[q], v[q + 1]});
+                continue;
+            }
             if (k == "TYPE" && !st.empty()) {
                 std::string t = upper(st[0]);
                 L.type = t == "ROUTING" ? LayerType::ROUTING : t == "CUT" ? LayerType::CUT : t == "MASTERSLICE" ? LayerType::MASTERSLICE : LayerType::OTHER;
@@ -330,6 +345,10 @@ private:
             if (k == "DIRECTION" && !st.empty()) {
                 std::string d = upper(st[0]);
                 p.dir = d == "OUTPUT" ? PinDir::OUTPUT : d == "INOUT" ? PinDir::INOUT : d == "FEEDTHRU" ? PinDir::INOUT : PinDir::INPUT;
+            } else if (k == "ANTENNAGATEAREA" && !st.empty()) {
+                p.antenna_gate_area = std::max(p.antenna_gate_area, num(st, 0));   // one entry per LAYER: the same oxide
+            } else if (k == "ANTENNADIFFAREA" && !st.empty()) {
+                p.antenna_diff_area = std::max(p.antenna_diff_area, num(st, 0));
             } else if (k == "USE" && !st.empty()) {
                 std::string u = upper(st[0]);
                 p.use = u == "POWER" ? PinUse::POWER : u == "GROUND" ? PinUse::GROUND : u == "CLOCK" ? PinUse::CLOCK

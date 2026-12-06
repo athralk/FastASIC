@@ -92,7 +92,7 @@ Model buildModel(const Floorplan& fp, const CellNetlist& nl, PinOffsets& offsets
     std::vector<int> movable(fp.components.size(), -1);
     for (size_t i = 0; i < fp.components.size(); ++i) {
         const FpComponent& c = fp.components[i];
-        if (c.fixed) continue;
+        if (c.fixed || c.macro->cls == MacroClass::BLOCK) continue;   // a macro not placed yet is left out
         movable[i] = static_cast<int>(m.comp.size());
         m.comp.push_back(static_cast<int>(i));
         m.w.push_back(static_cast<double>(c.macro->width));
@@ -106,6 +106,7 @@ Model buildModel(const Floorplan& fp, const CellNetlist& nl, PinOffsets& offsets
     std::vector<std::vector<Pin>> by_net(nl.netCount());
     for (size_t i = 0; i < fp.components.size(); ++i) {
         const FpComponent& c = fp.components[i];
+        if (movable[i] < 0 && !c.fixed) continue;
         const auto& inst = nl.instances[c.instance];
         const auto& off = offsets.of(inst.cell, c.macro);
         for (size_t k = 0; k < inst.pin_net.size(); ++k) {
@@ -563,6 +564,15 @@ PlaceResult placeDesign(Floorplan& fp, const CellNetlist& nl, const Lef& lef, co
     m.y = uy;
     res.hpwl_global = m.hpwl() / lef.dbu;
     res.ms_global = msSince(t0);
+    if (opt.global_only) {
+        for (size_t c = 0; c < n; ++c) {
+            FpComponent& comp = fp.components[m.comp[c]];
+            comp.x = static_cast<Dbu>(std::llround(m.x[c] - m.w[c] / 2));
+            comp.y = static_cast<Dbu>(std::llround(m.y[c] - m.h[c] / 2));
+            comp.placed = true;
+        }
+        return res;
+    }
 
     // ------------------------------------------------ legalization
     auto t1 = std::chrono::steady_clock::now();

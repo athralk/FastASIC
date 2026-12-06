@@ -107,7 +107,8 @@ class Elaborator {
     std::unordered_map<std::string, ExprPtr> params;
     std::unordered_map<std::string, Signal> signals;
     std::vector<std::string> signal_order;
-    std::unordered_set<std::string> integers;   // only usable as for-loop variables
+    std::unordered_set<std::string> integers;   // declared integers: for-loop variables, and (when also in
+                                                // `signals`) 32-bit signed variables assigned in the code
     std::unordered_map<std::string, const FunctionDecl*> functions;
     int call_depth = 0;
     int generate_count = 0;
@@ -474,14 +475,62 @@ class Elaborator {
 
     // ---------- Constant expressions (parameters, ranges, indices, shift amounts) ----------
 
+    // A bit / part select of a parameter or of a for-loop variable (k[4:0]): a constant when its
+    // indices are
+    bool isParamSelect(const Expr& e) const {
+        return (e.kind == ExprKind::BIT_SELECT || e.kind == ExprKind::PART_SELECT || e.kind == ExprKind::INDEXED_PART_SELECT) &&
+               !e.word && params.count(e.name) && !signals.count(e.name);
+    }
+
+    // Bit positions [lo, hi] a parameter select reads (a parameter's bits are numbered from 0)
+    std::pair<long long, long long> paramRange(const Expr& e) {
+        long long lo, hi;
+        if (e.kind == ExprKind::BIT_SELECT) {
+            lo = hi = requireConst(*e.operands[0], "a bit select of '" + e.name + "' needs a constant index");
+        } else if (e.kind == ExprKind::PART_SELECT) {
+            hi = requireConst(*e.operands[0], "part select bounds must be constants");
+            lo = requireConst(*e.operands[1], "part select bounds must be constants");
+            if (hi < lo) errorAt(e.line, "part select of '" + e.name + "' is reversed: write [high:low]");
+        } else {
+            long long base = requireConst(*e.operands[0], "indexed part select base must be a constant");
+            long long width = requireConst(*e.operands[1], "indexed part select width must be a constant");
+            if (width < 1) errorAt(e.line, "indexed part select width must be positive");
+            lo = e.op == "+:" ? base : base - width + 1;
+            hi = e.op == "+:" ? base + width - 1 : base;
+        }
+        if (lo < 0 || hi >= kMaxWidth) errorAt(e.line, "select [" + std::to_string(hi) + ":" + std::to_string(lo) + "] is out of range for '" + e.name + "'");
+        return {lo, hi};
+    }
+
+    // A select of a parameter with a variable index (KEY[8*i +: 8]): f() runs with the parameter
+    // visible as a wire holding its bits, numbered from 0
+    template <class F> auto asParamWire(const Expr& e, F f) {
+        const Expr& p = *params.at(e.name);
+        Signal sig;
+        sig.kind = NetKind::WIRE;
+        sig.is_vector = true;
+        sig.msb = static_cast<long long>(p.bits.size()) - 1;
+        sig.lsb = 0;
+        for (bool b : p.bits) sig.bits.push_back(constant(b));
+        signals[e.name] = std::move(sig);
+        auto r = f();
+        signals.erase(e.name);
+        return r;
+    }
+
     bool isConstant(const Expr& e) const {
         switch (e.kind) {
         case ExprKind::NUMBER: return true;
         case ExprKind::IDENTIFIER:
             if (params.count(e.name)) return true;
-            if (integers.count(e.name)) errorAt(e.line, "integer '" + e.name + "' can only be used as a for-loop variable");
-            if (!signals.count(e.name)) errorAt(e.line, "undeclared identifier '" + e.name + "'");
-            return false;
+            if (signals.count(e.name)) return false;
+            if (integers.count(e.name)) errorAt(e.line, "integer '" + e.name + "' is read outside a for loop but never assigned");
+            errorAt(e.line, "undeclared identifier '" + e.name + "'");
+        case ExprKind::BIT_SELECT:
+        case ExprKind::PART_SELECT:
+        case ExprKind::INDEXED_PART_SELECT:
+            if (!isParamSelect(e)) return false;
+            return std::all_of(e.operands.begin(), e.operands.end(), [&](const ExprPtr& op) { return isConstant(*op); });
         case ExprKind::UNARY:
         case ExprKind::BINARY:
         case ExprKind::TERNARY:
@@ -532,7 +581,7 @@ class Elaborator {
         auto it = signals.find(name);
         if (it != signals.end()) return it->second;
         if (params.count(name)) errorAt(line, "'" + name + "' is a parameter, not a signal");
-        if (integers.count(name)) errorAt(line, "integer '" + name + "' can only be used as a for-loop variable");
+        if (integers.count(name)) errorAt(line, "integer '" + name + "' is read outside a for loop but never assigned");
         errorAt(line, "undeclared net '" + name + "'");
     }
 
@@ -605,8 +654,41 @@ class Elaborator {
             return sig.wordWidth();
         }
         if (e.kind == ExprKind::BIT_SELECT) return 1;
+        if (e.kind == ExprKind::INDEXED_PART_SELECT && !isConstant(*e.operands[0])) return indexedWidth(e);
         auto [lo, hi] = staticRange(e, sig);
         return hi - lo + 1;
+    }
+
+    long long indexedWidth(const Expr& e) {
+        long long w = requireConst(*e.operands[1], "indexed part select width must be a constant");
+        if (w < 1) errorAt(e.line, "indexed part select width must be positive");
+        return w;
+    }
+
+    // word[base +: W] / word[base -: W] with a variable base: for every base the vector allows, the
+    // window it selects, gated by (base == value); bits outside the declared range read 0
+    Bits variableWindow(const Expr& e, const Signal& sig, const Bits& word) {
+        long long w = indexedWidth(e);
+        bool up = e.op == "+:";
+        Bits idx = evaluateSelf(*e.operands[0]);
+        long long lo_i = std::min(sig.msb, sig.lsb), hi_i = std::max(sig.msb, sig.lsb);
+        bool descending = sig.msb >= sig.lsb;   // [7:0]: the window's highest index is its MSB
+        Bits out(static_cast<size_t>(w), constant(false));
+        long long first = up ? lo_i - w + 1 : lo_i, last = up ? hi_i : hi_i + w - 1;
+        for (long long base = first; base <= last; ++base) {
+            NodePtr hit = equalsConstant(idx, base);
+            if (isConst(hit, false)) continue;
+            long long low = up ? base : base - w + 1;   // lowest index in the window
+            for (long long k = 0; k < w; ++k) {
+                long long index = descending ? low + k : low + w - 1 - k;
+                long long p = sig.position(index);
+                if (p < 0) continue;
+                const NodePtr& bit = word[static_cast<size_t>(p)];
+                if (!bit) checkedRead({bit}, e);
+                out[k] = orGate(out[k], andGate(hit, bit));
+            }
+        }
+        return out;
     }
 
     // idx == value, as one node (constant 0 when value does not fit in idx)
@@ -680,6 +762,7 @@ class Elaborator {
             std::vector<Candidate> cands = candidates(sig, false);
             return dynamicRead(word, cands, 1, evaluateSelf(*e.operands[0]), e);
         }
+        if (e.kind == ExprKind::INDEXED_PART_SELECT && !isConstant(*e.operands[0])) return variableWindow(e, sig, word);
         auto [lo, hi] = staticRange(e, sig);
         return checkedRead(Bits(word.begin() + lo, word.begin() + hi + 1), e);
     }
@@ -724,6 +807,11 @@ class Elaborator {
             if (e.name == "$clog2") return 32;
             return functionWidth(e);
         default:
+            if (isParamSelect(e)) {
+                if (!isConstant(e)) return asParamWire(e, [&] { return selectWidth(e); });
+                auto [lo, hi] = paramRange(e);
+                return hi - lo + 1;
+            }
             return selectWidth(e);
         }
     }
@@ -737,6 +825,7 @@ class Elaborator {
         case ExprKind::NUMBER:
             return e.is_signed;
         case ExprKind::BIT_SELECT: {   // a whole memory word keeps the memory's signedness
+            if (isParamSelect(e)) return false;
             const Signal& sig = lookupSignal(e.name, e.line);
             return sig.is_memory && !e.word && sig.is_signed;
         }
@@ -785,6 +874,14 @@ class Elaborator {
         case ExprKind::BIT_SELECT:
         case ExprKind::PART_SELECT:
         case ExprKind::INDEXED_PART_SELECT:
+            if (isParamSelect(e)) {   // bits past the parameter's width read 0
+                if (!isConstant(e)) return extend(asParamWire(e, [&] { return selectBits(e); }), width, sx);
+                auto [lo, hi] = paramRange(e);
+                const std::vector<bool>& pb = params.at(e.name)->bits;
+                Bits v;
+                for (long long k = lo; k <= hi; ++k) v.push_back(constant(k < static_cast<long long>(pb.size()) && pb[k]));
+                return extend(v, width, sx);
+            }
             return extend(selectBits(e), width, sx);
         case ExprKind::UNARY:
             return evaluateUnary(e, width, sx);
@@ -1215,7 +1312,7 @@ class Elaborator {
 
     void declareParams() {
         for (const auto& p : module.params) {
-            if (params.count(p.name)) errorAt(p.line, "parameter '" + p.name + "' is already declared");
+            if (params.count(p.name) || signals.count(p.name)) errorAt(p.line, "parameter '" + p.name + "' is already declared");
             auto it = param_values.find(p.name);
             long long width = p.msb ? declWidth(p.msb, p.lsb, p.line) : 0;
             params[p.name] = it != param_values.end() && !p.is_local
@@ -1223,13 +1320,61 @@ class Elaborator {
         }
     }
 
+    // Names assigned anywhere in a statement except in for-loop headers
+    static void assignedNames(const Expr& lhs, std::unordered_set<std::string>& out) {
+        if (lhs.kind == ExprKind::CONCAT) {
+            for (const auto& part : lhs.operands) assignedNames(*part, out);
+        } else if (!lhs.name.empty()) {
+            out.insert(lhs.name);
+        }
+    }
+    static void assignedOutsideForHeaders(const Stmt* s, std::unordered_set<std::string>& out) {
+        if (!s) return;
+        switch (s->kind) {
+        case StmtKind::BLOCK: for (const auto& st : s->stmts) assignedOutsideForHeaders(st.get(), out); return;
+        case StmtKind::BLOCKING:
+        case StmtKind::NONBLOCKING: assignedNames(*s->lhs, out); return;
+        case StmtKind::IF: assignedOutsideForHeaders(s->then_stmt.get(), out); assignedOutsideForHeaders(s->else_stmt.get(), out); return;
+        case StmtKind::CASE: for (const auto& item : s->items) assignedOutsideForHeaders(item.body.get(), out); return;
+        case StmtKind::FOR: assignedOutsideForHeaders(s->body.get(), out); return;
+        case StmtKind::TASK_CALL: for (const auto& a : s->args) if (a) assignedNames(*a, out); return;   // task outputs
+        default: return;
+        }
+    }
+
+    // An integer the code assigns (outside for-loop headers) is a variable: reg signed [31:0]
+    static NetDecl integerAsReg(const NetDecl& d) {
+        auto number = [&](long long v) {
+            auto e = std::make_shared<Expr>();
+            e->kind = ExprKind::NUMBER;
+            e->line = d.line;
+            for (int i = 0; i < 32; ++i) e->bits.push_back((v >> i) & 1);
+            return e;
+        };
+        NetDecl r = d;
+        r.kind = NetKind::REG;
+        r.is_signed = true;
+        r.msb = number(31);
+        r.lsb = number(0);
+        return r;
+    }
+
     void declareNets() {
-        for (const auto& decl : module.nets) {
-            if (params.count(decl.name)) errorAt(decl.line, "'" + decl.name + "' is already declared as a parameter");
-            if (decl.kind == NetKind::INTEGER) {
-                if (signals.count(decl.name) || !integers.insert(decl.name).second) errorAt(decl.line, "'" + decl.name + "' is already declared");
-                continue;
+        std::unordered_set<std::string> assigned;
+        for (const auto& ab : module.always) assignedOutsideForHeaders(ab.body.get(), assigned);
+        for (const auto& f : module.functions) assignedOutsideForHeaders(f.body.get(), assigned);
+        for (const auto& decl0 : module.nets) {
+            NetDecl as_reg;
+            const NetDecl* dp = &decl0;
+            if (decl0.kind == NetKind::INTEGER) {
+                if (params.count(decl0.name)) errorAt(decl0.line, "'" + decl0.name + "' is already declared as a parameter");
+                if (signals.count(decl0.name) || !integers.insert(decl0.name).second) errorAt(decl0.line, "'" + decl0.name + "' is already declared");
+                if (!assigned.count(decl0.name)) continue;   // only a for-loop variable
+                as_reg = integerAsReg(decl0);
+                dp = &as_reg;
             }
+            const NetDecl& decl = *dp;
+            if (params.count(decl.name)) errorAt(decl.line, "'" + decl.name + "' is already declared as a parameter");
 
             Signal sig;
             sig.kind = decl.kind;
@@ -1379,7 +1524,8 @@ class Elaborator {
             return;
         }
         if (e.kind == ExprKind::IDENTIFIER && integers.count(e.name)) {
-            errorAt(e.line, "integer '" + e.name + "' can only be assigned in a for-loop header");
+            if (params.count(e.name)) errorAt(e.line, "for-loop variable '" + e.name + "' cannot be assigned inside its loop");
+            if (!signals.count(e.name)) errorAt(e.line, "integer '" + e.name + "' can only be assigned in a for-loop header");
         }
         if (e.kind != ExprKind::IDENTIFIER && e.kind != ExprKind::BIT_SELECT && e.kind != ExprKind::PART_SELECT &&
             e.kind != ExprKind::INDEXED_PART_SELECT) {
@@ -1493,19 +1639,26 @@ class Elaborator {
         }
 
         // Locals shadow module signals for the duration of the call
+        std::unordered_set<std::string> assigned;
+        assignedOutsideForHeaders(f.body.get(), assigned);
         struct Binding { std::string name; std::optional<Signal> signal; ExprPtr param; bool integer; };
         std::vector<Binding> saved;
-        auto declare = [&](const NetDecl& d, const Bits* value) {
-            auto it = signals.find(d.name);
-            auto p = params.find(d.name);
-            saved.push_back({d.name, it == signals.end() ? std::nullopt : std::optional<Signal>(it->second),
-                             p == params.end() ? nullptr : p->second, integers.erase(d.name) != 0});
+        auto declare = [&](const NetDecl& d0, const Bits* value) {
+            auto it = signals.find(d0.name);
+            auto p = params.find(d0.name);
+            saved.push_back({d0.name, it == signals.end() ? std::nullopt : std::optional<Signal>(it->second),
+                             p == params.end() ? nullptr : p->second, integers.erase(d0.name) != 0});
             if (p != params.end()) params.erase(p);
-            if (d.kind == NetKind::INTEGER) {
-                integers.insert(d.name);
-                signals.erase(d.name);
-                return;
+            NetDecl as_reg;
+            const NetDecl* dp = &d0;
+            if (d0.kind == NetKind::INTEGER) {
+                integers.insert(d0.name);
+                signals.erase(d0.name);
+                if (!assigned.count(d0.name)) return;   // only a for-loop variable
+                as_reg = integerAsReg(d0);
+                dp = &as_reg;
             }
+            const NetDecl& d = *dp;
             Signal sig;
             sig.kind = NetKind::REG;
             sig.is_reg = true;
@@ -1687,13 +1840,19 @@ class Elaborator {
             NodePtr c = condition(*s.cond);
             if (isConst(c, true)) { exec(*s.then_stmt, env); return; }
             if (isConst(c, false)) { if (s.else_stmt) exec(*s.else_stmt, env); return; }
+            // Each branch runs on its own copy of the values, and reads inside it must see that
+            // copy: "x = a; y = x;" inside a branch reads the new x
             Env t = env, f = env;
             NodePtr outer = path_cond;
+            const std::map<std::string, Bits>* saved = overrides;
             path_cond = andGate(outer, c);
+            if (saved) overrides = &t.blocking;
             exec(*s.then_stmt, t);
             path_cond = andGate(outer, notGate(c));
+            if (saved) overrides = &f.blocking;
             if (s.else_stmt) exec(*s.else_stmt, f);
             path_cond = outer;
+            overrides = saved;
             merge(env, c, t, f, s.line);
             return;
         }
@@ -1791,11 +1950,15 @@ class Elaborator {
             if (isConst(c, false)) { from(k + 1, e); return; }
             Env t = e, f = e;
             NodePtr outer = path_cond;
+            const std::map<std::string, Bits>* saved = overrides;
             path_cond = andGate(outer, c);
+            if (saved) overrides = &t.blocking;
             exec(*items[k]->body, t);
             path_cond = andGate(outer, notGate(c));
+            if (saved) overrides = &f.blocking;
             from(k + 1, f);
             path_cond = outer;
+            overrides = saved;
             merge(e, c, t, f, items[k]->line);
         };
         from(0, env);
@@ -1817,7 +1980,16 @@ class Elaborator {
             exec(*s.body, env);
             params[var.name] = numberExpr(requireConst(*s.step->rhs, "for-loop step must be a constant expression"), s.line);
         }
+        long long final_value = evalConst(*params.at(var.name));
         params.erase(var.name);
+        // An integer that is also a variable keeps the value the loop left in it
+        if (signals.count(var.name)) {
+            Target t;
+            t.name = var.name;
+            t.width = static_cast<long long>(signals.at(var.name).bits.size());
+            for (long long p = 0; p < t.width; ++p) t.positions.push_back(p);
+            assignTargets({t}, constantBits(final_value, t.width), env.blocking, env.nonblocking, env, s.line);
+        }
     }
 
     // Async reset: "if (!rst_n)" / "if (rst)" at the top of the block, matching the edge
@@ -1840,8 +2012,12 @@ class Elaborator {
     }
 
     NodePtr portBit(const std::string& name, size_t line, const char* what) const {
+        // An input port, or a 1-bit wire aliasing one (Hardcaml writes "assign _77 = clk;"): the
+        // live-register check in run() traces the wire back and still rejects gated or derived clocks
         const Signal& sig = lookupSignal(name, line);
-        if (sig.kind != NetKind::INPUT || sig.bits.size() != 1) errorAt(line, std::string(what) + " '" + name + "' must be a 1-bit input port");
+        bool wire = sig.kind != NetKind::INPUT && !sig.is_reg && !sig.is_memory;
+        if ((sig.kind != NetKind::INPUT && !wire) || sig.bits.size() != 1)
+            errorAt(line, std::string(what) + " '" + name + "' must be a 1-bit input port or a wire assigned from one");
         return sig.bits[0];
     }
 
@@ -1922,6 +2098,7 @@ class Elaborator {
         }
         overrides = nullptr;
 
+        long long unreset = 0;   // registers of this block the reset branch leaves alone
         std::set<std::string> names;
         for (const auto& [n, v] : env.nonblocking) names.insert(n);
         for (const auto& [n, v] : env.blocking) names.insert(n);
@@ -1935,9 +2112,10 @@ class Elaborator {
             for (long long p : positions) {
                 RegisterBit reg = proto;
                 reg.name = sig.bits[p]->name;
-                if (reset_body) {
-                    const auto& rt = reset_env.touched[name];
-                    if (!rt.count(p)) errorAt(ab.line, "register '" + reg.name + "' is not given a value in the reset branch");
+                // Not assigned in the reset branch: a register without reset that keeps its value
+                // while the reset is active (the else branch does not run then), as in Yosys
+                bool no_reset = reset_body && !reset_env.touched[name].count(p);
+                if (reset_body && !no_reset) {
                     const Bits& rv = reset_env.nonblocking.count(name) ? reset_env.nonblocking.at(name) : reset_env.blocking.at(name);
                     if (!isConst(rv[p], false) && !isConst(rv[p], true)) {
                         errorAt(ab.line, "the asynchronous reset value of '" + reg.name + "' must be a constant");
@@ -1958,9 +2136,19 @@ class Elaborator {
                     q = target;
                 }
                 auto d = std::make_shared<GateNode>(sh.next_id++, GateType::OUTPUT, nextStateName(reg.name));
-                d->addFanin(next ? (*next)[p] : target);
-                sh.registers.push_back({reg, clock_node, reset_node, d, "line " + std::to_string(ab.line) + context()});
+                NodePtr next_bit = next ? (*next)[p] : target;
+                if (no_reset) {
+                    NodePtr active = proto.reset_active_low ? notGate(reset_node) : reset_node;
+                    next_bit = muxBit(active, target, next_bit);
+                    unreset++;
+                }
+                d->addFanin(next_bit);
+                sh.registers.push_back({reg, clock_node, no_reset ? nullptr : reset_node, d, "line " + std::to_string(ab.line) + context()});
             }
+        }
+        if (unreset) {
+            sh.notes.push_back("line " + std::to_string(ab.line) + context() + ": " + std::to_string(unreset) +
+                               " register bits have no reset value; they keep their value during reset");
         }
     }
 
@@ -2448,15 +2636,17 @@ public:
 
         resolveSrams();
 
-        // Every clock and reset must come straight from a top-level input
-        for (auto& pr : sh.registers) {
+        // Every clock and reset must come straight from a top-level input. Checked for live registers
+        // only (below): a dead register, such as a pipeline stage a parameter bypasses, may have its
+        // clock tied off.
+        auto checkClockAndReset = [&](Shared::PendingRegister& pr) {
             NodePtr c = traceNet(pr.clock);
             if (!sh.top_inputs.count(c.get())) {
                 throw std::runtime_error(pr.where + ": the clock of register '" + pr.bit.name +
                                          "' must come straight from a top-level input (gated or derived clocks are not supported)");
             }
             pr.bit.clock = c->name;
-            if (!pr.reset) continue;
+            if (!pr.reset) return;
             NodePtr r = traceNet(pr.reset);
             if (r->type == GateType::CONST0 || r->type == GateType::CONST1) {
                 bool high = r->type == GateType::CONST1;
@@ -2464,14 +2654,14 @@ public:
                     throw std::runtime_error(pr.where + ": the reset of register '" + pr.bit.name + "' is tied to its active level");
                 }
                 pr.bit.reset.clear();   // tied inactive: no reset
-                continue;
+                return;
             }
             if (!sh.top_inputs.count(r.get())) {
                 throw std::runtime_error(pr.where + ": the reset of register '" + pr.bit.name +
                                          "' must come straight from a top-level input");
             }
             pr.bit.reset = r->name;
-        }
+        };
 
         // Keep only registers that can affect an output (directly or through other registers),
         // as Yosys's opt_clean does; the others are dead logic
@@ -2498,6 +2688,7 @@ public:
         std::unordered_set<std::string> live_signals;
         for (size_t i = 0; i < sh.registers.size(); ++i) {
             if (!live[i]) continue;
+            checkClockAndReset(sh.registers[i]);
             design.registers.push_back(sh.registers[i].bit);
             design.forest.push_back(sh.registers[i].next);
             const std::string& n = sh.registers[i].bit.name;

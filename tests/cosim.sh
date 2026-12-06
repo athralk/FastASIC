@@ -9,6 +9,8 @@
 #
 # usage: tests/cosim.sh <FastASIC> <design.v> [vectors] [extra FastASIC options]
 #        COSIM_MUTATE='sed expression' edits the netlist first (to check that the check can fail)
+#        COSIM_NETLIST=file checks that netlist instead of running FastASIC (e.g. fastpnr -netlist-out);
+#        a netlist of PDK cells is simulated with the PDK's models (needs Icarus 12+, see IVERILOG_DIR)
 set -euo pipefail
 BIN=$1
 SRC=$2
@@ -18,7 +20,8 @@ VDIR=${PDK_ROOT:-$HOME/ttsetup/pdk}/ihp-sg13cmos5l/libs.ref/sg13cmos5l_sram/veri
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-"$BIN" -q "$@" -o "$TMP/netlist.v" "$SRC" > "$TMP/log.txt"
+if [ -n "${COSIM_NETLIST:-}" ]; then cp "$COSIM_NETLIST" "$TMP/netlist.v"   # a given netlist (fastpnr -netlist-out)
+else "$BIN" -q "$@" -o "$TMP/netlist.v" "$SRC" > "$TMP/log.txt"; fi
 if [ -n "${COSIM_MUTATE:-}" ]; then
     sed -E "$COSIM_MUTATE" "$TMP/netlist.v" > "$TMP/mutated.v"
     mv "$TMP/mutated.v" "$TMP/netlist.v"
@@ -70,7 +73,9 @@ else:
         elif n in ("rst", "reset"): drive.append(f"      {n} = t <= 2;")
         elif re.search("addr|ptr", n): drive.append(f"      {n} = $random & 7;")
         else: drive.append(f"      {n} = {{$random, $random}};")
-    body = "\n".join(drive) + f"\n      #5 {clk} = 1;\n      #5 {clk} = 0;\n{check}"
+    # compare (and change inputs) 1 ns after the falling edge, not at it: a negedge register
+    # samples at that edge, and inputs changed in the same time step race with it
+    body = "\n".join(drive) + f"\n      #5 {clk} = 1;\n      #5 {clk} = 0;\n      #1;\n{check}"
     kind = "cycles"
 open(f"{tmp}/tb.v", "w").write(f'''`timescale 1ns/1ps
 module tb;
@@ -94,7 +99,18 @@ for m in $(grep -oE '\bRM_IHPSG13_[A-Za-z0-9_]+' "$TMP/netlist.v" | sort -u); do
 if [ ${#sources[@]} -gt 3 ]; then
     sources+=("$VDIR/RM_IHPSG13_1P_core_behavioral_bm_bist.v" "$VDIR/RM_IHPSG13_2P_core_behavioral_bm_bist_ideal.v")
 fi
-iverilog -g2005 -DFUNCTIONAL -I "$(dirname "$SRC")" -o "$TMP/sim" "${sources[@]}" 2> "$TMP/iverilog.log" || {
+# Standard cells (a mapped netlist, --map or fastpnr -netlist-out): the PDK's own Verilog models
+CDIR=$(dirname "$(dirname "$VDIR")")/sg13cmos5l_stdcell/verilog
+# (-gspecify: the flip-flop models take their delayed_* inputs from the timing checks)
+# Icarus 12 or newer is needed for that: the Tiny Tapeout setup's (IVERILOG_DIR) when present
+SPECIFY=()
+if grep -q '\bsg13cmos5l_' "$TMP/netlist.v"; then
+    sources+=("$CDIR/sg13cmos5l_udp.v" "$CDIR/sg13cmos5l_stdcell.v")
+    SPECIFY=(-gspecify)
+    IVERILOG_DIR=${IVERILOG_DIR:-$HOME/ttsetup/iverilog/bin}
+    [ -x "$IVERILOG_DIR/iverilog" ] && PATH=$IVERILOG_DIR:$PATH
+fi
+iverilog -g2005 "${SPECIFY[@]}" -DFUNCTIONAL -I "$(dirname "$SRC")" -o "$TMP/sim" "${sources[@]}" 2> "$TMP/iverilog.log" || {
     cat "$TMP/iverilog.log"; exit 2; }
 vvp -n "$TMP/sim" > "$TMP/sim.log"
 grep -vE "^VCD|A_DLY" "$TMP/sim.log" | tail -n 6

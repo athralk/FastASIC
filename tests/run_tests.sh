@@ -285,6 +285,45 @@ PY
     check "fixed die too small for the pins" 1 "not enough room" "$PNR" -die 24 24 "$DIR/../bench/sta/netlists/mul16.v"
     check "fixed die, utilization reported" 0 "Die         250.00 x 250.00 um" "$PNR" -die 250 250 "$DIR/../bench/sta/netlists/mul16.v"
     check "cell without a LEF macro" 1 "unknown cell" "$PNR" "$DIR/pnr/unknown_cell.v"
+    # A Tiny Tapeout tile: die, rows, tracks and pins from Tiny Tapeout's 1x1 template, Metal4-only
+    # VPWR/VGND stripes, decap fill, antenna check, LEF abstract
+    TTDEF="$DIR/../bench/tt/tt_block_1x1_pgvdd.def"
+    "$BIN" -q --map delay -o "$FP_TMP/tt.cells.v" "$DIR/../bench/tt/tt_um_fastasic_counter.v" > /dev/null 2>&1
+    check "Tiny Tapeout 1x1 tile: routed without conflicts or opens, antenna-clean" 0 "0 violations, 0 diodes inserted (0 re-routes), 0 left" \
+        "$PNR" -tt-def "$TTDEF" -droute -o "$FP_TMP/tt.def" -lef-out "$FP_TMP/tt.lef" -netlist-out "$FP_TMP/tt.final.v" "$FP_TMP/tt.cells.v"
+    check "Tiny Tapeout tile: every signal pin exactly where the template puts it" 0 "pins identical" bash -c \
+        "diff <(awk '/^PINS/,/END PINS/' '$TTDEF' | grep -o 'PLACED ( [0-9]* [0-9]* )') <(awk '/^PINS/,/END PINS/' '$FP_TMP/tt.def' | grep -o 'PLACED ( [0-9]* [0-9]* )') && echo 'pins identical'"
+    check "Tiny Tapeout tile LEF: VPWR stripes where LibreLane puts them (first at 11.83 um)" 0 "RECT 11.830 3.560 13.930 151.420" grep -A6 "PIN VPWR" "$FP_TMP/tt.lef"
+    check "Tiny Tapeout tile: no TopMetal1 in the power grid" 1 "" grep -q "TopMetal1 [0-9]* + SHAPE STRIPE" "$FP_TMP/tt.def"
+    check "Tiny Tapeout tile: decap cells fill the gaps" 0 "sg13cmos5l_decap_8" grep -m1 -o "sg13cmos5l_decap_8" "$FP_TMP/tt.def"
+    check "template pin with no port in the netlist" 1 "is not a port of" "$PNR" -tt-def "$TTDEF" "$DIR/../bench/sta/netlists/mul16.v"
+    # Three SRAM macros (256x8, 256x16, 512x32) on a 6x2 tile: straps on their power columns, pins escaping upwards
+    "$BIN" -q --map delay -o "$FP_TMP/tt_sram.cells.v" "$DIR/../bench/tt/tt_um_fastasic_sram.v" > /dev/null 2>&1
+    check "Tiny Tapeout 6x2 tile with 3 SRAM macros: routed without conflicts or opens, antenna-clean" 0 "routed clean" bash -c \
+        "'$PNR' -tt-def '$DIR/../bench/tt/tt_block_6x2_pgvdd.def' -droute -o '$FP_TMP/tt_sram.def' '$FP_TMP/tt_sram.cells.v' > '$FP_TMP/tt_sram.log' && grep -q '0 conflicts, 0 unconnected nets' '$FP_TMP/tt_sram.log' && grep -q ', 0 left' '$FP_TMP/tt_sram.log' && grep -c 'RM_IHPSG13_1P_.* FS ;' '$FP_TMP/tt_sram.def' | grep -qx 3 && echo 'routed clean'"
+    # The same three on a 3x4 tile, too narrow for one row: two on the bottom edge (pins up), the
+    # 512x32 on the top edge clear of the I/O pins (pins down), far from the macros it faces
+    check "Tiny Tapeout 3x4 tile, more macros than fit in one row: one on the top edge, routed without conflicts or opens" 0 "top edge ok" bash -c \
+        "'$PNR' -j 1 -no-antenna -tt-def '$DIR/../bench/tt/tt_block_3x4_pgvdd.def' -droute -o '$FP_TMP/tt_sram34.def' '$FP_TMP/tt_sram.cells.v' > '$FP_TMP/tt_sram34.log' && grep -q '0 conflicts, 0 unconnected nets' '$FP_TMP/tt_sram34.log' && grep -c 'RM_IHPSG13_1P_.* \(FS\|S\) ;' '$FP_TMP/tt_sram34.def' | grep -qx 2 && grep 'RM_IHPSG13_1P_512x32.* \(N\|FN\) ;' '$FP_TMP/tt_sram34.def' | grep -q 'FIXED ( [0-9]* 514080 )' && echo 'top edge ok'"
+    check "antenna repair (limits scaled to 0.2): diodes inserted, re-routed, none left" 0 "repaired" bash -c \
+        "FASTPNR_ANTENNA_SCALE=0.2 '$PNR' -tt-def '$TTDEF' -droute -o '$FP_TMP/tt_ant.def' -netlist-out '$FP_TMP/tt_ant.v' '$FP_TMP/tt.cells.v' | grep -E 'Antenna .* [1-9][0-9]* diodes inserted \([1-9] re-routes\), 0 left' && grep -q sg13cmos5l_antennanp '$FP_TMP/tt_ant.v' && echo repaired"
+    check "lsta -fix-hold: delay cells fix register hold without breaking setup" 0 "setup violations 0 -> 0" \
+        "$LSTA" -q -corner fast -sdc "$DIR/sta/hold_uncertainty.sdc" -fix-hold -write "$FP_TMP/tt_hold.v" "$FP_TMP/tt.cells.v"
+    check "hold-fixed netlist: every register endpoint meets hold" 0 "0 failing register endpoints" bash -c \
+        "'$LSTA' -q -corner fast -sdc '$DIR/sta/hold_uncertainty.sdc' -endpoints '$FP_TMP/tt_hold.ep' '$FP_TMP/tt_hold.v' > /dev/null && echo \"\$(awk '\$2 == \"hold\" && \$1 ~ /\\// && \$7 < 0' '$FP_TMP/tt_hold.ep' | wc -l) failing register endpoints\""
+    if command -v iverilog > /dev/null && command -v yosys > /dev/null; then
+        for n in tt.final tt_ant tt_hold; do
+            check "$n.v (fastpnr / lsta netlist) co-simulated against the RTL" 0 "PASS" \
+                env COSIM_NETLIST="$FP_TMP/$n.v" bash "$DIR/cosim.sh" "$BIN" "$DIR/../bench/tt/tt_um_fastasic_counter.v" 2000
+        done
+    fi
+    if [ "${FASTASIC_SIGNOFF:-0}" = 1 ]; then
+        check "Tiny Tapeout tile with antenna diodes: IHP KLayout DRC deck, 0 violations" 0 "DRC violations (excluding metal density): 0" bash "$DIR/../tools/drc_klayout.sh" "$FP_TMP/tt_ant.def"
+        check "Tiny Tapeout tile with antenna diodes and decaps: IHP KLayout LVS deck matches" 0 "netlists match" bash "$DIR/../tools/lvs_klayout.sh" "$FP_TMP/tt_ant.def"
+        "$BIN" -q --map delay -o "$FP_TMP/tt_unused.cells.v" "$DIR/pnr/tt_counter_unused.v" > /dev/null 2>&1
+        "$PNR" -q -tt-def "$TTDEF" -droute -o "$FP_TMP/tt_unused.def" "$FP_TMP/tt_unused.cells.v" > /dev/null 2>&1
+        check "Tiny Tapeout tile with an unused input and tied outputs: LVS matches" 0 "netlists match" bash "$DIR/../tools/lvs_klayout.sh" "$FP_TMP/tt_unused.def"
+    fi
     if [ "${FASTASIC_OPENROAD:-0}" = 1 ]; then
         for d in mul16 sram_buffer fifo_2p; do
             check "OpenROAD accepts $d.fp.def (placement, power grid, global route)" 0 "global_route ok" bash "$DIR/../tools/check_def_openroad.sh" "$FP_TMP/$d.fp.def"
@@ -307,6 +346,11 @@ if command -v iverilog > /dev/null && command -v yosys > /dev/null; then
         for f in "$DIR"/lang/multipliers.v "$DIR"/lang/signed_math.v "$DIR"/cases/compare12.v; do
             check "$(basename "$f") --adder $style" 0 "PASS" bash "$DIR/cosim.sh" "$BIN" "$f" 20000 --adder "$style"
         done
+    done
+    # clocked designs: blocking temporaries in branches, registers a reset leaves alone, a bypassed stage,
+    # clocks through wires (Hardcaml) on both edges
+    for f in "$DIR"/seq/branch_temps.v "$DIR"/seq/blocking_in_clocked.v "$DIR"/seq/clock_alias.v; do
+        check "$(basename "$f") (clocked)" 0 "PASS" bash "$DIR/cosim.sh" "$BIN" "$f" 4000
     done
     export COSIM_MUTATE='1,/~\(/s/~\(/(/'
     check "co-simulation catches a planted bug (an inversion removed)" 1 "FAIL" bash "$DIR/cosim.sh" "$BIN" "$DIR/lang/multipliers.v" 20000

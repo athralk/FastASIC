@@ -1,10 +1,12 @@
 # Step 4: Timing (static timing analysis)
 
-Files: `timer.cpp`, `liberty.cpp`, `sdc.cpp`, `clock_tree.cpp`, `lsta_main.cpp`. The older simple model is in `sta.cpp` and `cell_library.cpp`.
+Files: `timer.cpp`, `liberty.cpp`, `sdc.cpp`, `clock_tree.cpp`, `hold_fix.cpp`, `spef.cpp`, `lsta_main.cpp`. The older simple model is in `sta.cpp` and `cell_library.cpp`.
 
 ## lsta: the timer (`timer.cpp`)
 
 lsta works on any flat gate-level netlist: our own, Yosys's or OpenLane's. Its results match OpenSTA's to within 0.007 ps, and it runs about 13× faster on large designs.
+
+**Libraries.** `-corner typ|fast|slow` loads IHP's standard-cell library for that corner. It also loads the same corner's Liberty file for every PDK SRAM (`RM_IHPSG13_*`) found in the netlist. The SRAMs' fast corner is characterised at −55 °C, the cells' at −40 °C. `-lib FILE` replaces all of this.
 
 **What it tracks.** For every pin it keeps:
 - the rise and fall arrival times, both latest and earliest
@@ -44,9 +46,36 @@ It reads the usual SDC commands:
 
 `lsta -cts BUF` builds a balanced tree of clock buffers before timing. No buffer drives more than the given fanout. It doesn't use placement yet, so the tree balances fanout, not wire length.
 
+## Wire delay after routing (`spef.cpp`, `-spef`)
+
+`lsta -spef design.spef` reads the wire parasitics of a routed layout, from `fastpnr -spef` or from OpenRCX. For each net it keeps the RC network.
+- **Loads:** the wire capacitance is added to the load the driver sees.
+- **Wire delay:** each sink gets the Elmore delay from the driver to its pin, with the pin capacitances of the corner being timed placed at their nodes.
+- **Names:** use the netlist that matches the SPEF. After `fastpnr`, that is its `-netlist-out` netlist, which has the tie cells and antenna diodes.
+
+How `fastpnr` extracts the parasitics is in [README_physical.md](README_physical.md#extraction-spefcpp--spef).
+
+## Hold repair (`hold_fix.cpp`, `-fix-hold`)
+
+`lsta -corner fast -fix-hold -write fixed.v` repairs hold from real timing, the way OpenROAD's `repair_timing -hold` does. Use the fast corner, where hold is tightest, and add `-spef` after routing.
+
+Each round:
+1. Time the netlist.
+2. Put a `dlygate4sd3_1` (`-hold-cell`) in front of every flip-flop data pin whose hold slack is below `-hold-margin` (default 0 ps).
+3. Time it again.
+4. A delay cell that makes its own endpoint fail setup, when it passed before, is taken out again, and that pin is left alone.
+
+Output ports are not touched, as in Tiny Tapeout's LibreLane setup (`DESIGN_REPAIR_BUFFER_OUTPUT_PORTS` is 0).
+
+On the Tiny Tapeout counter with a 600 ps hold uncertainty:
+- 45 delay cells in 3 rounds fix every register endpoint.
+- Setup still passes at the slow corner.
+- The netlist co-simulates against the RTL.
+
+This repair is separate from the structural one in synthesis (`--map delay`), which pads short flop-to-flop paths without timing them.
+
 ## Not modelled yet
 
-- wire delay from layout (SPEF files)
 - multiple clocks, false paths and multicycle paths
 - latches
 - on-chip variation

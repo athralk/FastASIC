@@ -1,13 +1,32 @@
 # Step 5: Physical design (floorplan → placement → routing)
 
-Files: `lef.cpp`, `floorplan.cpp`, `place.cpp`, `groute.cpp`, `droute.cpp`, `def.cpp`, `fastpnr_main.cpp`.
-Check scripts: `tools/check_def_openroad.sh`, `tools/compare_place_openroad.sh`, `tools/compare_groute_openroad.sh`, `tools/compare_droute_openroad.sh`, `tools/drc_klayout.sh`, `tools/lvs_klayout.sh`.
+Files: `lef.cpp`, `floorplan.cpp`, `place.cpp`, `groute.cpp`, `droute.cpp`, `antenna.cpp`, `spef.cpp`, `def.cpp`, `fastpnr_main.cpp`, and `include/progress.hpp` for the live log.
+Check scripts: `tools/check_def_openroad.sh`, `tools/compare_place_openroad.sh`, `tools/compare_groute_openroad.sh`, `tools/compare_droute_openroad.sh`, `tools/drc_klayout.sh`, `tools/lvs_klayout.sh`, `tools/gds_klayout.sh`, `tools/timing_openroad.sh`. Every option of `fastpnr` and of these scripts is listed in [COMMANDS.md](../COMMANDS.md).
 
 `fastpnr` turns a gate-level cell netlist into a routed layout. **The floorplan, placement, global routing and detailed routing (`-droute`) are done.** The routed designs pass IHP's own DRC and LVS decks, SRAM designs included.
 
 ```
-cell netlist + LEF ── floorplan ── placement ── fillers ── global routing ── detailed routing ── routed DEF
+cell netlist + LEF ── floorplan ── placement ── fillers ── global routing ── detailed routing ── antenna repair ── routed DEF
+                         │ (a tile: macros placed by connectivity)                                       ├── SPEF
+                         └─ Tiny Tapeout template                                                          ├── final netlist
+                                                                                                           └── LEF abstract
 ```
+
+**Live log.** While it runs, `fastpnr` writes one timestamped line to stderr for each event. The summary on stdout still comes at the end, and `-q` turns both off. The events are:
+- each stage starting and finishing
+- each global-routing round, with the overflow left
+- the start of detailed routing's first pass, and a line every 3 seconds while a pass is running
+- each detailed-routing round, with the conflicts left
+- each antenna repair
+
+The lines come from `include/progress.hpp`. For example:
+
+```
+[    5.8 s] detailed routing: first pass done, 7512 conflicts to negotiate away
+[    8.0 s] detailed routing: round 1/80, 2950 nets rerouted, 1135 conflicts left
+```
+
+If the conflict count stops falling from round to round, the router is stuck on that region.
 
 ## The two file formats
 
@@ -37,7 +56,7 @@ All coordinates are integers in database units (1 nm for IHP). Cut layers withou
 
 1. **Tie cells.** Pins tied to a constant (`1'b0` / `1'b1`) get a `tielo` / `tiehi` cell each, as OpenROAD's `insert_tiecells` does. DEF has no constants.
 2. **Size.** The core area is the cell area divided by the utilization (default 50%), plus each macro with its halo. The core is snapped to the 0.48 µm site grid and to whole 3.78 µm rows. Its origin sits on the Metal1 track grid, so the rows line up with the tracks. `-die W H` fixes the size instead.
-   For an IHP Tiny Tapeout digital standard-cell tile, pass `-tt-template path/to/tt_block_3x2_pgvdd.def`. The template supplies the die outline, fixed signal pin rectangles and supply names. Both supplies use near-full-height Metal4 ports over the vertical stripes, with via stacks down to the Metal1 row rails. The tile mode supports standard cells. The default grid also supports SRAM macros.
+   For an IHP Tiny Tapeout digital standard-cell tile, pass `-tt-template path/to/tt_block_3x2_pgvdd.def`. The template supplies the die outline, fixed signal pin rectangles and supply names. Both supplies use near-full-height Metal4 ports over the vertical stripes, with via stacks down to the Metal1 row rails. This mode supports standard cells only. For a tile with SRAM macros, use `-tt-def` (see the Tiny Tapeout section below).
 3. **Macros (SRAMs).**
    - They are packed left to right from the top of the core, in N orientation, so their pins (on the bottom edge) face the logic.
    - A 20 µm column of rows is always kept beside them, so the power grid can run past the macros.
@@ -56,12 +75,138 @@ All coordinates are integers in database units (1 nm for IHP). Cut layers withou
    - TopMetal1 drops vias onto the SRAMs' own Metal4 power pins.
    - Cut arrays respect the cut size, spacing and enclosure rules from the tech LEF.
    - Two repair passes make sure no part of the grid floats. A rail that no strap reaches gets its own strap. A strap segment that no top strap crosses (for example under a macro) gets a top strap.
-8. **Self-check** (`checkFloorplan`):
+8. **Decap.** `-decap` fills row gaps with `decap_8` / `decap_4` cells first (decoupling capacitance on the supply, as LibreLane's fill step does), then the filler cells close what is left. Decap cells have transistors, so they stay in the LVS schematic. Fill cells don't.
+9. **Self-check** (`checkFloorplan`):
    - rows stay inside the core, on the site grid, and clear of macros
    - the cells fit in the rows
    - every pin is inside the die, on a track, and has its own spot
    - macros don't overlap
    - no constant connections are left
+
+## A Tiny Tapeout tile (`-tt-def`)
+
+`fastpnr -tt-def tt_block_<tile>_pgvdd.def` floorplans a Tiny Tapeout project tile for IHP sg13cmos5l. The templates are in Tiny Tapeout's `tt-support-tools` (`tech/ihp-sg13cmos5l/def/`), and the 1x1 and 6x2 ones are copied in `bench/tt/`.
+
+- **Die, rows, tracks and pins** all come from the template. The pins are matched to the netlist's ports by name, so a `tt_um_*` module with the standard ports gets all 43 pins at exactly the template's spots: Metal4, on the top edge. A template pin with no port (or a port with no pin) is an error.
+- **Power grid as LibreLane builds it for Tiny Tapeout:**
+  - Metal4 VPWR/VGND stripes only, 2.1 µm wide, a pair every 50 µm.
+  - The first VPWR stripe is centred 10 µm into the core, and VGND sits 2 µm beside it. On the 6x4 tile that puts VPWR at 11.83–13.93 µm, the same as the LibreLane submission's LEF.
+  - TopMetal1 is left alone: it belongs to the chip-level grid.
+  - Every stripe is a port of the VPWR / VGND pin.
+  - The Metal1 rails join the stripes through via stacks.
+  - The stripes join each other through the rails, as in LibreLane's tile.
+  - `-no-top-straps`, `-pdn-names P G` and the strap options give the same grid outside Tiny Tapeout.
+- **Decap** is on.
+- **SRAM macros** (any of IHP's `RM_IHPSG13_*`, inferred from a registered read or instantiated) are supported; see below.
+- `-lef-out FILE` writes the tile's LEF abstract:
+  - its size
+  - every signal pin with its antenna gate or diffusion area
+  - VPWR / VGND with every stripe as a port
+  - obstructions: the exact shapes on Metal4 (the pin and stripe layer), and the bounding box of all metal on Metal1–Metal3, as Magic's pin-only abstract does
+- `-netlist-out FILE` writes the final netlist (tie cells and antenna diodes included) for gate-level simulation.
+
+**Results:**
+- **Counter, 1x1 tile:** 214 cells, routed in 0.3 s with 0 conflicts. IHP's KLayout DRC deck finds 0 violations (metal density aside) and the LVS deck matches. The final netlist co-simulates against the RTL.
+- **The Hardcaml 10BASE-T Ethernet design, 6x4 tile** (1289 × 711 µm, the size of its LibreLane submission):
+  - 27,805 cells, 4,510 flip-flops, 53% of the rows
+  - placed and routed with 0 conflicts and 0 opens in 12 min 45 s on one thread, 1.2 GB
+  - 4,030 min-area fixes are still left undone
+
+### SRAM macros on a tile
+
+A tile has no TopMetal1, so a macro's power can only come from the Metal4 stripes. The approach is the one in Ken Pettit's walkthrough of an IHP SRAM on a CMOS5L tile:
+
+- **Placement:** see [Where the macros go](#where-the-macros-go) below. The rows are cut around each macro and its 10 µm halo.
+- **Power:**
+  - Every IHP SRAM brings its supplies out as vertical Metal4 columns, 2.81 µm wide (4.42 µm on some 2-port macros): `VDD!` and `VSS!` alternating 5.62 µm apart, with `VDDARRAY!` on the `VDD!` columns above the periphery.
+  - The regular stripes keep clear of the macros. Over each macro, full-height VPWR/VGND stripe pairs are centred on pairs of its own `VDD!` and `VSS!` columns, at least 25 µm apart. A stripe lying on a column is the connection.
+  - The columns are read from each macro's LEF, so every macro of the family is handled the same way.
+  - A column qualifies when it carries one net, is at least a stripe wide, and covers the macro's height except for short gaps. The ~6.6 µm gap between `VDD!` and `VDDARRAY!` has no metal in the macro's GDS.
+  - Any supply pin still unfed gets a stripe pair of its own, or a note.
+  - A stripe runs the full tile height unless it would cross another macro with no column of its own net under it. There it stops, so it can never short to that macro. This happens only when a top-edge macro and a bottom-edge macro overlap in x without their columns lining up (for example, the 3x4 test below: 28 of 52 stripes stop at a macro). The rails keep the grid one net. The power-pin rule (every stripe within 10 µm of the top and bottom edges) is not checked by Tiny Tapeout's precheck for this PDK, and LibreLane builds the submitted GDS from its own power grid.
+- **Pin escapes:** each SRAM pin gets a Metal2 stub up from the pin, a Via2 on a Metal3 row just above the macro, and a Metal3 patch to a grid node.
+  - The patch reaches out to the nearest node whose Metal4 node above is free. Under a power stripe, or next to the macro's Metal4 obstructions, the node right at the stub has no way out but its own Metal3 row, which neighbouring escapes can close.
+  - Global routing puts a macro pin in the gcell just outside the macro, where the escape lands. The gcell inside the macro may have no free track at all at the boundary next to the macro edge.
+- **Antenna diodes** for a macro's input pins go in the rows nearest the pin, above the halo.
+
+**Supported macros:** all 30 of IHP's `sg13cmos5l_sram` macros share this layout: 20 one-port, from 64×16 up to 8192×32, and 10 two-port, up to 1024×32. Checked so far:
+
+| Macro | Size (µm) | Where |
+|---|---|---|
+| `RM_IHPSG13_1P_256x8_c3_bm_bist` | 236.8 × 74.1 | `bench/tt/tt_um_fastasic_sram.v`, 6x2 tile |
+| `RM_IHPSG13_1P_256x16_c2_bm_bist` | 236.8 × 118.8 | same |
+| `RM_IHPSG13_1P_512x32_c2_bm_bist` | 416.6 × 191.3 | same |
+| `RM_IHPSG13_1P_256x32_c2_bm_bist` | 416.6 × 118.8 | the Hardcaml Ethernet design, 8x4 tile |
+
+For each one, a check of every stripe over the macro against the macro's real GDS Metal4 found:
+- each stripe touches only supply columns of its own net
+- each of `VDD!`, `VDDARRAY!` and `VSS!` is fed
+
+LVS treats the SRAMs as black boxes, so it cannot see this.
+
+#### Where the macros go
+
+Every IHP SRAM has its signal pins on its bottom edge and its supplies on vertical Metal4 columns, so a macro is never rotated by 90°. It sits in one of two places:
+- **On the bottom edge of the core, turned over** (FS, or S if it is also mirrored in x), so that its pins face up into the cells.
+- **On the top edge, upright** (N, or FN), so that its pins face down. It must stay clear of the Tiny Tapeout I/O pins, whose x span (plus 20 µm on each side) is kept free.
+
+The rules for any two macros:
+- They are either side by side with both halos between them, or on opposite edges.
+- If they are on opposite edges and overlap in x, their pins face each other across at least 100 µm of rows (`FloorplanOptions::macro_pin_band`). Earlier tries showed that a narrower gap traps the pins of the lower macro: with 40 µm, global routing stalled at 3,140 overflow.
+
+**Netlist order** (`-macros-in-order`, and the fallback):
+- The macros go side by side along the bottom edge, from the left, in netlist order.
+- Macros that do not fit there go on the top edge, in the bottom row's slots taken from the right, so their power columns line up with the macros below.
+- If no slot is wide enough, the macro goes at the first legal position along the top edge from the right end.
+
+**By connectivity** (the default):
+1. The standard cells are placed once without the macros (global placement only).
+2. `planTemplateMacros` (`floorplan.cpp`) scores packed layouts. It tries every order of the macros for up to 6 of them (pairwise swaps above that), packing from the left or the right end, with each macro's x mirror chosen separately. The score is the wire length of the macros' nets, with each pin at its real position, plus the cells a macro would push aside.
+3. Its 3 best distinct layouts, and the netlist-order layout, each get a real global placement. The one with the shortest wire wins.
+
+This costs a few seconds: on a 15,000-cell 8x4 design, each global placement takes about 1 s. The chosen layout appears in the summary as `Macro` lines, with the instance, macro, lower-left corner in µm and orientation, ready to copy into LibreLane's `MACROS` config.
+
+**What it found so far:** on the three test designs, netlist order was already the best. The planner's score cannot see how crowded the cells near the I/O pins get, and the real placements rated its 3 picks 0.7–50% worse:
+- On 6x2, putting the 512x32 SRAM under the I/O pins shortens the macro nets but squeezes the logic that talks to the pins.
+- On the five-SRAM 8x4 design (all 256x32), the order makes little difference.
+
+A layout where netlist order is clearly bad (a macro wired to the I/O listed last, say) is where connectivity will pay. A better score, one that models how crowded the region near the pins gets, is the next step.
+
+**Still an error:** a macro too tall for the tile, or macros that fit neither edge.
+
+**Results:**
+- **Three SRAMs, 6x2 tile:** 661 cells. Routed in 10 s with 0 conflicts, 0 opens and 0 antenna violations left (16 diodes, 1 re-route).
+  - IHP's DRC deck: 0 violations.
+  - LVS: match, with all 360 SRAM pins probed, 0 opens and 0 shorts.
+  - The final netlist co-simulates against the RTL with IHP's SRAM models.
+- **Three SRAMs, 3x4 tile** (too narrow for one row): the 256x8 and 256x16 on the bottom edge, and the 512x32 on the top edge, right of the I/O pins and about 380 µm above them. Routed in 15 s with 0 conflicts and 0 opens. Antenna repair leaves 1 violation after 5 rounds, and 2 gates have no room for a diode.
+- **The Hardcaml Ethernet design with its frame buffer in one 256×32 SRAM, 8x4 tile:** 5,039 cells, down from 27,805 with flip-flop memories.
+  - Placed and routed in 22 s, down from 60 min, with 0 conflicts, 0 opens and 0 antenna violations left.
+  - Setup passes at all three corners: Fmax about 85 MHz at the slow corner, against the 60 MHz clock.
+
+## Antenna check and diodes (`antenna.cpp`)
+
+While the chip is made, layer by layer, a wire connected to a gate but not yet to any diffusion collects charge from the plasma etch. Too much metal per unit of gate area breaks the gate oxide.
+
+**The rules** come from the tech LEF:
+- Each metal layer allows 200 times the gate area, summed over the layers so far (`ANTENNACUMAREARATIO`).
+- Each via layer allows 20 times the gate area on its own (`ANTENNAAREARATIO`).
+- Once a driver's diffusion is connected, the `...DIFFAREARATIO` tables allow much more.
+
+**The check** follows OpenROAD's model. For each routing layer L, from the bottom up:
+- The gate's piece of its net is the metal connected to it through layers up to L only. That is what exists while L is being etched.
+- The ratio on L is that piece's area on L, divided by the gate area of all the gates in the piece.
+- The cumulative ratio adds the ratios of the layers below.
+
+The gate and diffusion areas come from the cell LEF.
+
+**The repair** runs after detailed routing, unless `-no-antenna` is given:
+1. Every failing gate gets an `sg13cmos5l_antennanp` diode in the nearest free gap of its own row or a nearby one. The diode is connected to the gate's net.
+2. The fillers are redone.
+3. Global and detailed routing run again.
+4. This repeats until no gate fails, up to five times. A re-route moves wires on other nets too, so a few gates can fail anew.
+
+`FASTPNR_ANTENNA_SCALE` scales every limit down, to exercise the repair. At 0.2, the counter tile gets 2 diodes, one re-route, and 0 violations left. DRC, LVS and co-simulation all still pass.
 
 ## Placement (`place.cpp`)
 
@@ -184,6 +329,19 @@ Full-flow benchmarks, OpenROAD on 16 threads, are in the main README (`tools/ben
 Both layouts are judged by the same IHP KLayout DRC deck, and fastpnr's also passes LVS.
 TritonRoute uses fewer vias and slightly less wire. Part of the difference is that it also routes on Metal1. fastpnr never does, so every pin costs a Via1 and every turn a via. Raising our via cost barely changes the count.
 
+**Memory.** Each detailed-routing thread has its own search workspace over the whole grid, about 14 bytes per node. On a 6x4 Tiny Tapeout tile that is about 250 MB per thread, so `-j 16` would need about 4 GB. The threads are therefore capped to fit in `FASTPNR_WORKSPACE_MB` (default 1536), and a note says so.
+
+## Extraction (`spef.cpp`, `-spef`)
+
+`fastpnr -droute -spef design.spef` writes the parasitics of the routed wires as IEEE 1481 SPEF, for `lsta -spef` or any other timer.
+- **Networks:** each net becomes an RC network. Its nodes are the pin access points, the wire junctions and the via positions.
+- **Resistance:** wires use the tech LEF's sheet resistance times length over width. Vias use the LEF via resistance.
+- **Capacitance:** the tech LEF's area and edge capacitance, scaled by 1.35 to stand in for coupling between neighbouring wires, which isolated LEF values leave out.
+- **Patches:** the metal patches that fill notches between close vias are included.
+- **Sinks:** each sink pin is named as `instance:PIN`, so `lsta` can place the corner's pin capacitance at the right node and compute the Elmore delay.
+
+`tests/spef_regression.cpp` checks junctions, vias, patches, open nets and the corner loads on hand-built layouts. Against OpenRCX with IHP's own extraction rules, `tools/timing_openroad.sh` gives an independent judge of the same routed DEF.
+
 ## Independent check by OpenROAD
 
 `tools/check_def_openroad.sh design.def` loads our DEF into OpenROAD (docker image `openlane2:2.3.10`) and runs:
@@ -227,5 +385,11 @@ OpenROAD takes 285 ms in total and 64 ms for the floorplan step itself. Its run 
 
 - Fewer vias: short Metal1 connections inside and between neighbouring cells.
 - GPU routing: batches of nets whose bounding boxes do not overlap, one thread block per net. This needs the CUDA toolkit.
-- Extraction (SPEF) and timing-driven routing with lsta.
-- Metal fill for the density rules, and GDS output.
+- Timing-driven routing with lsta: critical nets first, shorter and on fewer vias.
+- Hold repair inside `fastpnr` after routing: time with the extracted SPEF, add delay cells in nearby gaps, route again.
+- A fast design-rule check of fastpnr's own geometry, so IHP's KLayout deck (15–30 min on an 8x4 tile) is needed only for sign-off.
+- Antenna repair that always converges. Today a design can still end with 1–2 violations after 5 rounds, or a gate with no room for a diode.
+- One tie cell shared by nearby pins (today: one per pin, about 1,400 on a design with many unused resets).
+- A better score for macro placement on a tile, one that sees how crowded the logic near the I/O pins gets.
+- Metal fill for the density rules.
+- The min-area fixes still left on large designs (4,030 on the Ethernet tile).
