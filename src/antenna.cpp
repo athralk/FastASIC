@@ -43,8 +43,68 @@ struct Dsu {
 
 } // namespace
 
-AntennaResult checkAntennas(const Floorplan& fp, const CellNetlist& nl, const Lef& lef, const DrouteResult& routes, double limit_scale) {
+bool pinCentre(const FpComponent& c, const std::string& pin, Dbu& x, Dbu& y) {
+    int lp = c.macro->pinIndex(pin);
+    if (lp < 0 || c.macro->pins[lp].shapes.empty()) return false;
+    Rect r = placed(c, c.macro->pins[lp].shapes[0].rect);
+    x = (r.x0 + r.x1) / 2;
+    y = (r.y0 + r.y1) / 2;
+    return true;
+}
+
+FreeSites::FreeSites(const Floorplan& fp) : fp_(fp) {
+    for (const FpComponent& c : fp.components)
+        if (c.placed && !c.fixed) used_[c.y].push_back({c.x, c.x + c.macro->width});
+    for (auto& [y, v] : used_) std::sort(v.begin(), v.end());
+}
+
+bool FreeSites::isFree(const FpRow& r, Dbu x, Dbu width) {
+    const Dbu sw = fp_.site->width, sh = fp_.site->height;
+    Dbu x1 = x + width;
+    if (x < r.x || x1 > r.x + r.count * sw) return false;
+    for (const Rect& b : fp_.macro_blockages) if (b.overlaps({x, r.y, x1, r.y + sh})) return false;
+    const auto& v = used_[r.y];
+    auto it = std::lower_bound(v.begin(), v.end(), std::make_pair(x1, Dbu(0)));
+    if (it != v.begin() && std::prev(it)->second > x) return false;
+    return true;
+}
+
+bool FreeSites::take(Dbu width, Dbu gx, Dbu gy, Dbu gw, Dbu& out_x, Dbu& out_y, Orient& out_orient, int rows) {
+    const Dbu sw = fp_.site->width, sh = fp_.site->height;
+    // Nearest free spot: same row first, then the rows above and below
+    const FpRow* best_row = nullptr;
+    Dbu best_x = 0, best_d = -1;
+    for (const FpRow& r : fp_.rows) {
+        Dbu dy = std::llabs(r.y - gy);
+        if (dy > rows * sh || (best_d >= 0 && dy > best_d)) continue;
+        Dbu cx = r.x + ((std::max(gx, r.x) - r.x) / sw) * sw;
+        for (Dbu step = 0; step < 200 * sw; step += sw) {
+            for (Dbu x : {cx - step, cx + step + gw}) {
+                Dbu xs = r.x + ((x - r.x) / sw) * sw;
+                if (!isFree(r, xs, width)) continue;
+                Dbu dist = dy + std::llabs(xs - gx);
+                if (best_d < 0 || dist < best_d) { best_d = dist; best_row = &r; best_x = xs; }
+            }
+            if (best_row && step > best_d) break;
+        }
+    }
+    if (!best_row) return false;
+    out_x = best_x;
+    out_y = best_row->y;
+    out_orient = best_row->orient;
+    auto& row = used_[out_y];
+    row.insert(std::upper_bound(row.begin(), row.end(), std::make_pair(out_x, out_x + width)), {out_x, out_x + width});
+    return true;
+}
+
+AntennaResult checkAntennas(const Floorplan& fp, const CellNetlist& nl, const Lef& lef, const DrouteResult& routes, double limit_scale,
+                            const std::vector<int>* only) {
     AntennaResult res;
+    std::vector<char> selected;
+    if (only) {
+        selected.assign(nl.netCount(), 0);
+        for (int n : *only) if (n >= 0 && n < static_cast<int>(selected.size())) selected[n] = 1;
+    }
     std::map<std::string, const LefVia*> via_by_name;
     for (const LefVia& v : lef.vias) via_by_name[v.name] = &v;
     std::map<int, Dbu> width;
@@ -58,7 +118,7 @@ AntennaResult checkAntennas(const Floorplan& fp, const CellNetlist& nl, const Le
     const double um2 = 1.0 / (static_cast<double>(lef.dbu) * lef.dbu);
 
     for (const DrouteNet& dn : routes.nets) {
-        if (dn.netlist_net < 0) continue;
+        if (dn.netlist_net < 0 || (only && !selected[dn.netlist_net])) continue;
         // Elements: metal shapes (layer, rect), with via pads joined to their via; pins as shape groups
         struct Shape { int layer; Rect r; int group; };   // group: -1 metal, >= 0 via k (its pads), or pin
         std::vector<Shape> shapes;
@@ -183,22 +243,7 @@ int insertAntennaDiodes(Floorplan& fp, CellNetlist& nl, const Lef& lef, const Li
     int dpin = -1;
     for (size_t k = 0; k < dc->pins.size(); ++k) if (dc->pins[k].dir != PinDir::OUTPUT) dpin = static_cast<int>(k);
     if (dpin < 0) throw std::runtime_error("antenna diode cell " + diode_cell + " has no input pin");
-    const Dbu sw = fp.site->width, sh = fp.site->height;
-
-    // Occupied intervals of each row (by its y), kept sorted
-    std::map<Dbu, std::vector<std::pair<Dbu, Dbu>>> used;
-    for (const FpComponent& c : fp.components)
-        if (c.placed && !c.fixed) used[c.y].push_back({c.x, c.x + c.macro->width});
-    for (auto& [y, v] : used) std::sort(v.begin(), v.end());
-    auto isFree = [&](const FpRow& r, Dbu x) {
-        Dbu x1 = x + dm->width;
-        if (x < r.x || x1 > r.x + r.count * sw) return false;
-        for (const Rect& b : fp.macro_blockages) if (b.overlaps({x, r.y, x1, r.y + sh})) return false;
-        const auto& v = used[r.y];
-        auto it = std::lower_bound(v.begin(), v.end(), std::make_pair(x1, Dbu(0)));
-        if (it != v.begin() && std::prev(it)->second > x) return false;
-        return true;
-    };
+    FreeSites sites(fp);
     // One diode per failing gate pin (a gate failing on several layers appears once)
     std::map<std::pair<int, int>, bool> done;
     int added = 0;
@@ -218,24 +263,9 @@ int insertAntennaDiodes(Floorplan& fp, CellNetlist& nl, const Lef& lef, const Li
                 gw = 0;
             }
         }
-        // Nearest free spot: same row first, then the rows above and below
-        const FpRow* best_row = nullptr;
-        Dbu best_x = 0, best_d = -1;
-        for (const FpRow& r : fp.rows) {
-            Dbu dy = std::llabs(r.y - gy);
-            if (dy > 4 * sh || (best_d >= 0 && dy > best_d)) continue;
-            Dbu cx = r.x + ((std::max(gx, r.x) - r.x) / sw) * sw;
-            for (Dbu step = 0; step < 200 * sw; step += sw) {
-                for (Dbu x : {cx - step, cx + step + gw}) {
-                    Dbu xs = r.x + ((x - r.x) / sw) * sw;
-                    if (!isFree(r, xs)) continue;
-                    Dbu dist = dy + std::llabs(xs - gx);
-                    if (best_d < 0 || dist < best_d) { best_d = dist; best_row = &r; best_x = xs; }
-                }
-                if (best_row && step > best_d) break;
-            }
-        }
-        if (!best_row) { no_room++; continue; }
+        Dbu px, py;
+        Orient po;
+        if (!sites.take(dm->width, gx, gy, gw, px, py, po)) { no_room++; continue; }
         CellNetlist::Instance inst;
         inst.name = "ANTENNA_" + std::to_string(added) + "_" + nl.instances[v.instance].name;
         inst.cell = dc;
@@ -246,12 +276,10 @@ int insertAntennaDiodes(Floorplan& fp, CellNetlist& nl, const Lef& lef, const Li
         c.instance = static_cast<int>(nl.instances.size()) - 1;
         c.macro = dm;
         c.placed = true;
-        c.x = best_x;
-        c.y = best_row->y;
-        c.orient = best_row->orient;
+        c.x = px;
+        c.y = py;
+        c.orient = po;
         fp.components.push_back(c);
-        auto& row = used[c.y];
-        row.insert(std::upper_bound(row.begin(), row.end(), std::make_pair(c.x, c.x + dm->width)), {c.x, c.x + dm->width});
         added++;
     }
     return added;

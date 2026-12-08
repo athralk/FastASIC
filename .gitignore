@@ -7,3 +7,6 @@ tests/sat_fuzz
 /fastpnr
 /runs/
 /tests/spef_regression
+
+# Personal notes on how the code works (kept local)
+/content/

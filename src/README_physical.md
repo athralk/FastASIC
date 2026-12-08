@@ -184,6 +184,18 @@ A layout where netlist order is clearly bad (a macro wired to the I/O listed las
   - Placed and routed in 22 s, down from 60 min, with 0 conflicts, 0 opens and 0 antenna violations left.
   - Setup passes at all three corners: Fmax about 85 MHz at the slow corner, against the 60 MHz clock.
 
+## Reusing a macro placement (`-macro-place FILE`)
+
+Choosing macro positions by connectivity tries several candidates with a global placement each. That takes several seconds on a large tile, and a small netlist change can pick a different candidate, which moves everything else too.
+
+With `-macro-place FILE`:
+- **If FILE names exactly this netlist's macros** (the same instances and cells), they go where it says and no candidates are tried.
+- **Otherwise** (no file yet, a macro missing, a different cell), the placement is chosen as usual and written to FILE, with a note saying why.
+
+Pass the same file on every run, and runs on a netlist that only gained buffers, delay cells or diodes keep their macros in place. The result is repeatable: on the 6x2 tile, two runs with the same file give byte-identical DEFs.
+
+The file uses the same `Macro <instance> <cell> at (x, y) <orient>` lines as fastpnr's summary, so `grep '^Macro' pnr.out > macros.place` also makes one.
+
 ## Antenna check and diodes (`antenna.cpp`)
 
 While the chip is made, layer by layer, a wire connected to a gate but not yet to any diffusion collects charge from the plasma etch. Too much metal per unit of gate area breaks the gate oxide.
@@ -200,13 +212,27 @@ While the chip is made, layer by layer, a wire connected to a gate but not yet t
 
 The gate and diffusion areas come from the cell LEF.
 
-**The repair** runs after detailed routing, unless `-no-antenna` is given:
-1. Every failing gate gets an `sg13cmos5l_antennanp` diode in the nearest free gap of its own row or a nearby one. The diode is connected to the gate's net.
-2. The fillers are redone.
-3. Global and detailed routing run again.
-4. This repeats until no gate fails, up to five times. A re-route moves wires on other nets too, so a few gates can fail anew.
+**The repair** runs after detailed routing, unless `-no-antenna` is given. It is incremental: only the failing nets are routed again, and every other net keeps its wires. Each round:
+1. **Layer hop.** A net failing for the first time, on a layer below the top routing layer, is re-routed. Within 2 gcells of the failing gate, its wires on the failing layer and below cost `FASTPNR_HOP_COST` times more (default 4). The net climbs to a higher layer right at the gate, so the piece of metal the gate sees during etching stays short. Away from the gate it routes as usual: lower-layer metal there is not connected to the gate until the higher layer is made, and by then the driver drains the charge.
+2. **Diode.** A net that was already hopped and still fails, or that fails on the top layer, gets an `sg13cmos5l_antennanp` diode next to the gate, in the nearest free gap of its own row or a nearby one. The diode is connected to the gate's net, and the fillers are redone.
+3. **Partial re-route.** Detailed routing runs again with the earlier routing kept (`DrouteOptions::keep`). Only the failing nets are searched, plus any net whose kept route now crosses a new diode's pin. Negotiation then clears any conflicts as usual, and global routing is not run again.
+4. The antenna check after a partial re-route covers only the nets that re-route changed. Untouched nets cannot have changed.
+5. The rounds repeat until no gate fails, up to 7 times. They stop early if two rounds in a row make no progress.
 
-`FASTPNR_ANTENNA_SCALE` scales every limit down, to exercise the repair. At 0.2, the counter tile gets 2 diodes, one re-route, and 0 violations left. DRC, LVS and co-simulation all still pass.
+On the 6x2 three-SRAM tile, 14 violations are fixed in 2 partial re-routes (10 hops, 8 diodes) in 2.8 s. Before, this took 2 full re-routes and 20 diodes. With limits scaled to 0.3, 60 violations are fixed in 3.3 s.
+
+**Why the hop is local.** A first version made a failing net's lower layers more expensive along its whole length. Each such net then took about 100 times longer to route than a normal net on a dense tile. It also crowded the top layer, which set off long negotiations. Making the cost apply only near the gate fixed both. Tuned on the 6x2 tile:
+
+| hop cost | radius (gcells) | 14 violations | 60 violations (limits x0.3) |
+|---|---|---|---|
+| 2, whole net | — | 6 diodes, 4.2 s | 41 diodes, 9.9 s |
+| 2 | 1 | 12 diodes, 2.6 s | 49 diodes, 3.5 s |
+| 4 | 1 | 9 diodes, 3.5 s | 41 diodes, 5.2 s |
+| 4 (default) | 2 (default) | 8 diodes, 3.4 s | 39 diodes, 3.3 s |
+
+`FASTPNR_HOP_COST=0` turns the hop off, so it is diodes only. `FASTPNR_HOP_RADIUS` sets the radius in gcells.
+
+`FASTPNR_ANTENNA_SCALE` scales every limit down, to exercise the repair. At 0.2, the counter tile gets 6 diodes, one partial re-route, and 0 violations left.
 
 ## Placement (`place.cpp`)
 
@@ -331,6 +357,26 @@ TritonRoute uses fewer vias and slightly less wire. Part of the difference is th
 
 **Memory.** Each detailed-routing thread has its own search workspace over the whole grid, about 14 bytes per node. On a 6x4 Tiny Tapeout tile that is about 250 MB per thread, so `-j 16` would need about 4 GB. The threads are therefore capped to fit in `FASTPNR_WORKSPACE_MB` (default 1536), and a note says so.
 
+## Timing and hold repair after routing (`-sdc`, `-fix-hold`)
+
+With `-sdc FILE`, after detailed routing and antenna repair, fastpnr times the design at the fast, typ and slow corners with the wires it just routed. With `-fix-hold`, it then repairs hold. Before placement, the wires don't exist yet, so delay cells added then are guesses. Here they're placed where they're needed and timed with the real routing.
+
+**Timing the routed design.** fastpnr's netlist is bound to cells made from the LEF, which have shapes but no timing. For each corner:
+- A copy of the netlist is bound to that corner's Liberty cells, the standard cells plus the SRAMs in the netlist. Pins are matched by name, and nets keep their numbers.
+- The current routing is extracted to SPEF in memory.
+- lsta's timer runs on the copy with that SPEF.
+
+**One repair round:**
+1. Each corner, from fast to typ to slow, runs `fixHoldViolations`, the code behind `lsta -fix-hold`, on the Liberty copy. A `dlygate4sd3_1` goes in front of every data pin whose hold slack is below the target: `-hold-margin` at fast (default 50 ps), 0 at typ and slow. A delay cell that makes setup fail at the **slow** corner is taken out again.
+2. The edits are replayed onto fastpnr's netlist: new nets, re-wired flip-flop pins, new delay cells.
+3. Each new delay cell goes in the nearest free spot, up to 8 rows away, to the cell at the end of its chain. For an SRAM, that is next to the pin it feeds, not the SRAM's corner, since an SRAM is hundreds of µm wide. A cell with no free spot is left out and its pin reconnected.
+4. The fillers are redone. Only the nets that gained or lost a pin, and the new nets, are routed again (`DrouteOptions::keep`). Antenna repair then runs on just those nets.
+5. The rounds repeat, up to 4 times, until hold is met at every corner.
+
+On the 6x2 three-SRAM tile, synthesised without hold cells, hold starts at −444 / −542 / −754 ps (fast / typ / slow, 95 / 53 / 37 failing endpoints). Most are SRAM data inputs. 202 delay cells in 2 partial re-routes bring it to +53 / +209 / +451 ps in 5 s. Setup still passes at every corner, and the result has 0 conflicts, 0 opens and 0 antenna violations.
+
+**Nets without guides.** The new nets have no global-routing guide, and the cells near an SRAM's pins fill up, so a delay cell can land some way from its pin. Its net's search window is then long and thin, and can be blocked by an obstacle. The router now widens such a window step by step (4 gcells, then 16) before it searches the whole grid. On the 6x2 tile, that took hold repair from 109 s to 5 s, because the 115 full-grid searches went away.
+
 ## Extraction (`spef.cpp`, `-spef`)
 
 `fastpnr -droute -spef design.spef` writes the parasitics of the routed wires as IEEE 1481 SPEF, for `lsta -spef` or any other timer.
@@ -386,9 +432,8 @@ OpenROAD takes 285 ms in total and 64 ms for the floorplan step itself. Its run 
 - Fewer vias: short Metal1 connections inside and between neighbouring cells.
 - GPU routing: batches of nets whose bounding boxes do not overlap, one thread block per net. This needs the CUDA toolkit.
 - Timing-driven routing with lsta: critical nets first, shorter and on fewer vias.
-- Hold repair inside `fastpnr` after routing: time with the extracted SPEF, add delay cells in nearby gaps, route again.
 - A fast design-rule check of fastpnr's own geometry, so IHP's KLayout deck (15–30 min on an 8x4 tile) is needed only for sign-off.
-- Antenna repair that always converges. Today a design can still end with 1–2 violations after 5 rounds, or a gate with no room for a diode.
+- Antenna repair when a gate has no room for a diode nearby: today that gate is reported and left failing.
 - One tie cell shared by nearby pins (today: one per pin, about 1,400 on a design with many unused resets).
 - A better score for macro placement on a tile, one that sees how crowded the logic near the I/O pins gets.
 - Metal fill for the density rules.

@@ -43,3 +43,4 @@ void writeSpef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, co
 
 // Read wire parasitics and retain the RC network for reduction with timing-corner pin loads.
 SpefData readSpef(const std::string& path);
+SpefData readSpef(std::istream& in);

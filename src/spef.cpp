@@ -420,9 +420,13 @@ void writeSpef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, co
 }
 
 SpefData readSpef(const std::string& path) {
-    auto t0 = std::chrono::steady_clock::now();
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot open SPEF file: " + path);
+    return readSpef(in);
+}
+
+SpefData readSpef(std::istream& in) {
+    auto t0 = std::chrono::steady_clock::now();
 
     SpefData data;
     double c_to_ff = 1000.0; // default 1 PF -> 1000 fF

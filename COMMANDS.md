@@ -103,7 +103,15 @@ Run `tests/cosim.sh` with `COSIM_NETLIST=tile.v` to simulate the final netlist a
 ./lsta -corner fast -sdc design.sdc -fix-hold -write cells_hold.v cells.v
 ```
 
-This puts `dlygate4sd3_1` delay cells in front of the flip-flop inputs that fail hold. It takes out any cell that would make setup fail. After routing, add `-spef design.spef` and give it the `-netlist-out` netlist. Place and route the repaired netlist again.
+This puts `dlygate4sd3_1` delay cells in front of the flip-flop inputs that fail hold. It takes out any cell that would make setup fail.
+
+**Better: repair hold after routing, inside `fastpnr`**, from a netlist without hold cells:
+
+```bash
+./fastpnr -tt-def tile.def -droute -sdc design.sdc -fix-hold -o tile.def -netlist-out tile.v cells.v
+```
+
+This times the routed design with its real wires at the fast, typ and slow corners. Each delay cell goes in a free spot next to the flip-flop (or SRAM pin) it feeds, and only the changed nets are routed again. Hold must reach `-hold-margin` (default 50 ps) at the fast corner and 0 at typ and slow. Setup is checked at the slow corner. The summary gets one `Timing` line per corner. Delay cells added before placement are guesses about wires that don't exist yet. These ones are placed where they're needed and timed with the actual routing.
 
 ### Check that two designs do the same thing
 
@@ -235,7 +243,8 @@ By default, `fastpnr` floorplans, places and globally routes. Add `-droute` for 
 [    0.6 s] global routing: round 4/60, 11 nets rerouted, overflow 0
 [    5.8 s] detailed routing: first pass done, 7512 conflicts to negotiate away
 [    8.0 s] detailed routing: round 1/80, 2950 nets rerouted, 1135 conflicts left
-[   10.7 s] antenna: repair 1 of 5, 8 diodes added; routing again
+[   10.7 s] antenna: repair 1, 5 nets climb a layer, 3 diodes added; re-routing 8 nets
+[   10.7 s] detailed routing: 7480 nets keep their routes, 9 to route
 ```
 
 If the conflicts stop falling from round to round, routing is stuck. To keep the log in a file and still watch it, run `./fastpnr ... 2> route.log` in one terminal and `tail -f route.log` in another.
@@ -278,19 +287,25 @@ If the conflicts stop falling from round to round, routing is stuck. To keep the
 
 | Option | Meaning |
 |---|---|
-| `-droute` | detailed routing: every wire and via. Antenna check and diode repair follow, for up to 5 rounds. |
+| `-droute` | detailed routing: every wire and via. Antenna check and repair follow: the failing nets are re-routed to a higher layer near their gates, or get a diode. Only those nets are routed again, for up to 7 rounds. |
 | `-no-antenna` | skip the antenna check and repair |
+| `-sdc FILE` | after detailed routing, time the design at the fast, typ and slow corners with the extracted wires. The summary gets setup and hold per corner. |
+| `-fix-hold` | with `-sdc`: repair hold after routing. Delay cells go next to the failing flip-flops or SRAM pins, and only their nets are routed again. Setup is kept at the slow corner. Exit code 1 if hold still fails at any corner. |
+| `-hold-margin PS` | hold slack `-fix-hold` reaches at the fast corner. Default: 50. At typ and slow it is 0. |
+| `-macro-place FILE` | reuse the macro placement saved in FILE when it names this netlist's macros. Otherwise choose one and write it to FILE. Pass the same file every run to keep the macros in place between runs. Any file of `Macro` lines from fastpnr's summary works. |
 | `-no-route` | stop after placement |
 | `-layers L1 L2` | signal layers. Default: `Metal2 Metal4`. |
 | `-adjust A` | share of tracks the global router leaves for detailed routing. Default: 0.3. |
 | `-gcell N` | global-routing cell size in tracks. Default: 15. |
-| `-j N` | detailed-routing threads. Default: 1. More threads do not help on current designs: they cost more memory and save no time. |
+| `-j N` | detailed-routing threads. Default: 1. More threads help little: on a dense tile with tens of thousands of cells, `-j 8` makes the first detailed route only slightly faster, and each thread adds its own search workspace (see `FASTPNR_WORKSPACE_MB`). |
 
 ### Reading the summary
 
 - **`Detailed ... 0 conflicts, 0 unconnected nets`** is what you need. A conflict is a short or a spacing error. An unconnected net is an open.
 - **`min-area fixes N (M left)`** is a pessimistic count. Layouts with thousands "left" have passed IHP's DRC with 0 violations. The DRC script has the final word.
-- **`Antenna ... 0 left`** means every gate passes the antenna rule.
+- **`Hold repair`** gives the delay cells placed, the partial re-routes, and any left out (they broke setup, or had no free spot nearby).
+- **`Timing <corner> setup ... hold ...`** gives the worst slack and the failing endpoints per corner, timed with the routed wires (`-sdc`).
+- **`Antenna ... 0 left`** means every gate passes the antenna rule. The line also gives the nets moved up a layer, the diodes added, the partial re-routes, and the time the antenna stage took.
 - **`Check failed: ...`** lines on stderr, with exit code 1, mean the layout is not clean.
 
 ## Sign-off scripts (KLayout, OpenROAD)
@@ -360,6 +375,10 @@ The tests are grouped into folders:
 | `FASTPNR_THREADS`, `FASTPNR_ASTAR_WEIGHT`, `FASTPNR_VIA_COST`, `FASTPNR_WRONG_WAY`, `FASTPNR_OTHER_LAYER`, `FASTPNR_ACCESS_PENALTY`, `FASTPNR_TOP_VIA` | `fastpnr` | Detailed-router tuning, for experiments only. The defaults are the tested ones. |
 | `FASTPNR_WORKSPACE_MB` | `fastpnr` | Memory the detailed-routing threads may use, in MB. Default: 1536, or half the free memory if that is less. Each thread needs about 14 bytes per grid node, so `-j` is capped to fit. |
 | `FASTPNR_ANTENNA_SCALE` | `fastpnr` | Scales the antenna limits (for example 0.2 to force repairs in a test) |
+| `FASTPNR_HOP_COST` | `fastpnr` | Antenna layer hop: how much more a failing net's wires on the failing layer and below cost near the failing gate when it is re-routed. Default: 4. 0 means diodes only. |
+| `FASTPNR_HOP_RADIUS` | `fastpnr` | Antenna layer hop: how far from the failing gate the extra cost applies, in gcells. Default: 2. |
+| `FASTPNR_TRACE_HOLD` | `fastpnr` | For each hold delay cell: the cell it feeds, the spot it aimed for, and where it went. |
+| `FASTPNR_TRACE_SEARCH` | `fastpnr` | Each net that needed a search over the whole grid, with its search box. |
 | `FASTPNR_TRACE` | `fastpnr` | Debug output: pin access per cell type, search statistics per round, and dumps of nets that fail. It is very verbose. The live log is the normal way to follow a run. |
 
 ## Exit codes

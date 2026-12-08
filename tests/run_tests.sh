@@ -289,7 +289,7 @@ PY
     # VPWR/VGND stripes, decap fill, antenna check, LEF abstract
     TTDEF="$DIR/../bench/tt/tt_block_1x1_pgvdd.def"
     "$BIN" -q --map delay -o "$FP_TMP/tt.cells.v" "$DIR/../bench/tt/tt_um_fastasic_counter.v" > /dev/null 2>&1
-    check "Tiny Tapeout 1x1 tile: routed without conflicts or opens, antenna-clean" 0 "0 violations, 0 diodes inserted (0 re-routes), 0 left" \
+    check "Tiny Tapeout 1x1 tile: routed without conflicts or opens, antenna-clean" 0 "0 violations, 0 nets moved up a layer, 0 diodes inserted (0 re-routes), 0 left" \
         "$PNR" -tt-def "$TTDEF" -droute -o "$FP_TMP/tt.def" -lef-out "$FP_TMP/tt.lef" -netlist-out "$FP_TMP/tt.final.v" "$FP_TMP/tt.cells.v"
     check "Tiny Tapeout tile: every signal pin exactly where the template puts it" 0 "pins identical" bash -c \
         "diff <(awk '/^PINS/,/END PINS/' '$TTDEF' | grep -o 'PLACED ( [0-9]* [0-9]* )') <(awk '/^PINS/,/END PINS/' '$FP_TMP/tt.def' | grep -o 'PLACED ( [0-9]* [0-9]* )') && echo 'pins identical'"
@@ -307,6 +307,8 @@ PY
         "'$PNR' -j 1 -no-antenna -tt-def '$DIR/../bench/tt/tt_block_3x4_pgvdd.def' -droute -o '$FP_TMP/tt_sram34.def' '$FP_TMP/tt_sram.cells.v' > '$FP_TMP/tt_sram34.log' && grep -q '0 conflicts, 0 unconnected nets' '$FP_TMP/tt_sram34.log' && grep -c 'RM_IHPSG13_1P_.* \(FS\|S\) ;' '$FP_TMP/tt_sram34.def' | grep -qx 2 && grep 'RM_IHPSG13_1P_512x32.* \(N\|FN\) ;' '$FP_TMP/tt_sram34.def' | grep -q 'FIXED ( [0-9]* 514080 )' && echo 'top edge ok'"
     check "antenna repair (limits scaled to 0.2): diodes inserted, re-routed, none left" 0 "repaired" bash -c \
         "FASTPNR_ANTENNA_SCALE=0.2 '$PNR' -tt-def '$TTDEF' -droute -o '$FP_TMP/tt_ant.def' -netlist-out '$FP_TMP/tt_ant.v' '$FP_TMP/tt.cells.v' | grep -E 'Antenna .* [1-9][0-9]* diodes inserted \([1-9] re-routes\), 0 left' && grep -q sg13cmos5l_antennanp '$FP_TMP/tt_ant.v' && echo repaired"
+    check "fastpnr -fix-hold: hold repaired after routing, met at the fast, typ and slow corners" 0 "hold met" bash -c \
+        "'$PNR' -tt-def '$TTDEF' -droute -sdc '$DIR/../bench/tt/tt.sdc' -fix-hold -o '$FP_TMP/tt_holdpnr.def' '$FP_TMP/tt.cells.v' > '$FP_TMP/tt_holdpnr.log' && grep -q 'Hold repair [1-9]' '$FP_TMP/tt_holdpnr.log' && grep -q '0 conflicts, 0 unconnected nets' '$FP_TMP/tt_holdpnr.log' && test \$(grep -cE '^Timing .* hold [0-9]+ ps \(0 failing\)' '$FP_TMP/tt_holdpnr.log') = 3 && echo 'hold met'"
     check "lsta -fix-hold: delay cells fix register hold without breaking setup" 0 "setup violations 0 -> 0" \
         "$LSTA" -q -corner fast -sdc "$DIR/sta/hold_uncertainty.sdc" -fix-hold -write "$FP_TMP/tt_hold.v" "$FP_TMP/tt.cells.v"
     check "hold-fixed netlist: every register endpoint meets hold" 0 "0 failing register endpoints" bash -c \

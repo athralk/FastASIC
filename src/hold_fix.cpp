@@ -49,12 +49,22 @@ HoldFixReport fixHoldViolations(CellNetlist& nl, const Library& lib, const Sdc& 
     rep.violations_before = r.hold_violations;
     rep.wns_before = r.wns_hold;
     rep.setup_violations_before = r.setup_violations;
+    // hold slacks from r; setup slacks from r, or from the setup timer when there is one
+    auto pinSlacks = [&](const TimingResult& res) {
+        auto s = slacks(res);
+        if (opt.setup_timer) {
+            for (auto& [pin, v] : s) v.setup = 1e30;
+            for (const EndpointSlack& e : opt.setup_timer(nl).endpoints)
+                if (e.check == "setup") s[e.pin].setup = std::min(s[e.pin].setup, e.slack);
+        }
+        return s;
+    };
 
     std::set<std::string> blocked;            // pins where a delay cell broke setup
     std::vector<bool> removed;                // delay instances taken out again
     struct Insert { int inst; int pin; int orig_net; int delay; std::string where; };
     for (int round = 0; round < opt.max_rounds; ++round) {
-        auto before = slacks(r);
+        auto before = pinSlacks(r);
         std::unordered_map<std::string, int> index;
         for (size_t i = 0; i < nl.instances.size(); ++i) index[nl.instances[i].name] = static_cast<int>(i);
         std::vector<Insert> added;
@@ -85,7 +95,7 @@ HoldFixReport fixHoldViolations(CellNetlist& nl, const Library& lib, const Sdc& 
         rep.rounds++;
         removed.resize(nl.instances.size(), false);
         r = analyzeNetlistTiming(nl, lib, sdc, quiet);
-        auto after = slacks(r);
+        auto after = pinSlacks(r);
         bool reverted_any = false;
         for (const Insert& a : added) {
             const PinSlack& was = before[a.where];

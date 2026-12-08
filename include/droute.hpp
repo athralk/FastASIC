@@ -14,8 +14,19 @@
 #include "floorplan.hpp"
 #include "groute.hpp"
 #include "lef.hpp"
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+// The grid routing of every net before finishing, kept so a later call can re-route only some nets
+struct DrouteState {
+    int nx = 0, ny = 0, nl = 0;
+    std::unordered_map<int, size_t> of_net;                      // netlist net -> index below
+    std::vector<std::vector<uint32_t>> used, partners;
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> edges;
+    std::vector<char> ok;
+};
 
 struct DrouteOptions {
     int max_iterations = 80;
@@ -28,6 +39,18 @@ struct DrouteOptions {
     double other_layer = 1.0;       // inside a guide but not on the layer global routing chose (higher values added vias on mul16)
     double astar_weight = 1.2;      // A* estimate weight: 1.2 halves the search for 0.2% more wire (mac32)
     int threads = 1;                // worker threads for spatial-wave parallel routing (portable std::thread)
+    // Incremental re-route: with `keep`, every net keeps its routing from that earlier call except the
+    // netlist nets in `reroute` (and any kept route that a new pin or obstacle now blocks); negotiation
+    // then clears the conflicts as usual
+    std::shared_ptr<const DrouteState> keep;
+    std::vector<int> reroute;
+    // Layer hop for antenna repair: near each spot (a failing gate), the net's wires on `layer` and
+    // below cost `hop_cost` times more, so the net climbs to a higher layer right at the gate. Only the
+    // gate's own stub of lower metal counts against it, so the rest of the net routes as usual.
+    struct HopSpot { int net; int layer; Dbu x, y; };
+    std::vector<HopSpot> hops;
+    double hop_cost = 4.0;
+    double hop_radius_gcells = 2.0;
 };
 
 struct DrouteSegment {
@@ -61,6 +84,9 @@ struct DrouteResult {
     double wirelength_um = 0;
     long vias = 0;
     double ms_setup = 0, ms_route = 0, ms_finish = 0;
+    int nets_routed = 0;            // nets searched in the first pass (all of them unless `keep` was given)
+    std::vector<int> rerouted;      // netlist nets whose routing this call changed (all nets without `keep`)
+    std::shared_ptr<const DrouteState> state;
     std::vector<std::string> notes;
 };
 

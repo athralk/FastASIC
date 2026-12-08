@@ -72,6 +72,8 @@ On the Tiny Tapeout counter with a 600 ps hold uncertainty:
 - Setup still passes at the slow corner.
 - The netlist co-simulates against the RTL.
 
+**Inside `fastpnr`, after routing** (`fastpnr -sdc design.sdc -fix-hold`), the same code runs on the routed design. See [README_physical.md](README_physical.md#timing-and-hold-repair-after-routing--sdc--fix-hold). There, setup is judged at the slow corner by a second timer (`HoldFixOptions::setup_timer`), not at the fast corner where hold is checked.
+
 This repair is separate from the structural one in synthesis (`--map delay`), which pads short flop-to-flop paths without timing them.
 
 ## Not modelled yet

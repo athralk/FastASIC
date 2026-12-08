@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -953,6 +954,24 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         return c;
     };
     auto usable = [&](Node n, int net) { return !blocked[n] ? (pin_owner[n] < 0 || pin_owner[n] == net) : pin_owner[n] == net; };
+    // antenna layer hops: per router net, the spots (node i, j and LEF layer) near which it climbs
+    struct Hop { int i, j, layer; };
+    std::vector<std::vector<Hop>> hops_of(nets.size());
+    int hop_ri = 0, hop_rj = 0;
+    if (!opt.hops.empty()) {
+        std::unordered_map<int, int> id_of_net;
+        for (size_t k = 0; k < nets.size(); ++k) id_of_net[nets[k].netlist_net] = static_cast<int>(k);
+        auto nearest = [](const std::vector<Dbu>& v, Dbu x) {
+            int k = static_cast<int>(std::lower_bound(v.begin(), v.end(), x) - v.begin());
+            return std::clamp(k, 0, static_cast<int>(v.size()) - 1);
+        };
+        for (const auto& h : opt.hops) {
+            auto it = id_of_net.find(h.net);
+            if (it != id_of_net.end()) hops_of[it->second].push_back({nearest(G.xs, h.x), nearest(G.ys, h.y), h.layer});
+        }
+        hop_ri = std::max(1, static_cast<int>(opt.hop_radius_gcells * gr.gcell / (G.xs[1] - G.xs[0])));
+        hop_rj = std::max(1, static_cast<int>(opt.hop_radius_gcells * gr.gcell / (G.ys[1] - G.ys[0])));
+    }
     // via cost between layer l and l + 1; going up to the top layer can cost more
     std::vector<double> via_cost_up(G.nl, opt.via_cost * unit);
     if (G.nl >= 2) via_cost_up[G.nl - 2] = opt.via_cost * opt.top_via_factor * unit;
@@ -981,6 +1000,9 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
               : ctx.in_guide[gc] == ctx.guide_stamp                  ? opt.other_layer
                                                                      : opt.outside_guide;
         }
+        if (l > 0 && !hops_of[net].empty())
+            for (const Hop& h : hops_of[net])
+                if (G.lef[l] <= h.layer && std::abs(i - h.i) <= hop_ri && std::abs(j - h.j) <= hop_rj) { g *= opt.hop_cost; break; }
         return base * g * (1.0 + hist[n]) * (1.0 + pres * conflict);
     };
     auto occupy = [&](SearchCtx& ctx, RNet& net, int id, Node n) {
@@ -1099,8 +1121,10 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         net.used.clear();
         net.edges.clear();
     };
+    std::vector<char> touched(nets.size(), 0);
     auto routeNet = [&](SearchCtx& ctx, int id, int margin, bool allow_fallback) -> bool {
         RNet& net = nets[id];
+        touched[id] = 1;
         ctx.nextMark();
         bool all_guides = (guide_of[net.netlist_net] < 0);
         if (!all_guides) {
@@ -1157,8 +1181,19 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                     ripUp(net);
                     return false;
                 }
-                ctx.stat_fallbacks++;
-                ok = connect(ctx, net, id, ctx.tree, p, 0, 0, G.nx - 1, G.ny - 1, all_guides);
+                // widen the window step by step before searching the whole grid (a net without guides,
+                // or a thin window across an obstacle, usually needs only a little more room)
+                for (int grow : {4, 16}) {
+                    if (ok) break;
+                    const int gi = static_cast<int>(grow * gr.gcell / sx), gj = static_cast<int>(grow * gr.gcell / sy);
+                    ok = connect(ctx, net, id, ctx.tree, p, std::max(0, i0 - gi), std::max(0, j0 - gj), std::min(G.nx - 1, i1 + gi), std::min(G.ny - 1, j1 + gj), all_guides);
+                    ctx.stat_searches++;
+                }
+                if (!ok) {
+                    ctx.stat_fallbacks++;
+                    if (trace_search) fprintf(stderr, "fallback: net %s pin %zu of %zu, box %d..%d x %d..%d\n", nl.net_names[net.netlist_net].c_str(), k, net.pin_order.size(), i0, i1, j0, j1);
+                    ok = connect(ctx, net, id, ctx.tree, p, 0, 0, G.nx - 1, G.ny - 1, all_guides);
+                }
             }
             if (!ok) { net.ok = false; continue; }
             ctx.tree = net.used;
@@ -1263,9 +1298,46 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         long ha = (nets[a].gx1 - nets[a].gx0) + (nets[a].gy1 - nets[a].gy0), hb = (nets[b].gx1 - nets[b].gx0) + (nets[b].gy1 - nets[b].gy0);
         return ha != hb ? ha < hb : a < b;
     });
+    // Incremental: nets outside opt.reroute take their earlier route back when it still fits
+    // (every node usable by the net, every pin reached); the rest are searched
+    std::vector<int> first = order;
+    if (opt.keep && opt.keep->nx == G.nx && opt.keep->ny == G.ny && opt.keep->nl == G.nl) {
+        const DrouteState& K = *opt.keep;
+        std::unordered_set<int> again(opt.reroute.begin(), opt.reroute.end());
+        std::vector<char> on(N, 0);
+        first.clear();
+        for (int id : order) {
+            RNet& net = nets[id];
+            auto k = K.of_net.find(net.netlist_net);
+            bool fits = !again.count(net.netlist_net) && k != K.of_net.end() && K.ok[k->second];
+            if (fits) {
+                const auto& used = K.used[k->second];
+                for (Node n : used) {
+                    if (!usable(n, id)) { fits = false; break; }
+                }
+                if (fits) {
+                    for (Node n : used) on[n] = 1;
+                    for (const Pin& p : net.pins) {
+                        bool reached = false;
+                        for (Node t : p.terms) reached |= on[t] != 0;
+                        if (!reached) { fits = false; break; }
+                    }
+                    for (Node n : used) on[n] = 0;
+                }
+            }
+            if (!fits) { first.push_back(id); continue; }
+            net.used = K.used[k->second];
+            net.partners = K.partners[k->second];
+            net.edges = K.edges[k->second];
+            for (Node n : net.used) { occ[n]++; who[n] = id; }
+            for (Node n : net.partners) { pocc[n]++; pwho[n] = id; }
+        }
+        progress::log("detailed routing: %zu nets keep their routes, %zu to route (%d pins without access, %d pin clashes)", nets.size() - first.size(), first.size(), res.pins_without_access, owner_clash);
+    }
+    res.nets_routed = static_cast<int>(first.size());
     pass_name = "first pass";
-    progress::log("detailed routing: first pass over %zu nets", nets.size());
-    routeBatch(order, 1, false);
+    progress::log("detailed routing: first pass over %zu nets", first.size());
+    routeBatch(first, 1, false);
 
     // Conflicts: a node used by two nets, or two nets on adjacent nodes of one track
     std::vector<char> pad(N, 0);
@@ -1404,6 +1476,21 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     res.conflicts = conflicts(nullptr);
     res.shorts = shorts;
     res.ms_route = msSince(t1);
+
+    {
+        auto st = std::make_shared<DrouteState>();
+        st->nx = G.nx; st->ny = G.ny; st->nl = G.nl;
+        for (size_t id = 0; id < nets.size(); ++id) {
+            st->of_net[nets[id].netlist_net] = id;
+            st->used.push_back(nets[id].used);
+            st->partners.push_back(nets[id].partners);
+            st->edges.push_back(nets[id].edges);
+            st->ok.push_back(nets[id].ok);
+        }
+        res.state = st;
+        for (size_t id = 0; id < nets.size(); ++id)
+            if (touched[id]) res.rerouted.push_back(nets[id].netlist_net);
+    }
 
     // ------------------------------------------------ finishing: gaps, minimum area, output
     progress::log("detailed routing: negotiation over, %ld conflicts left; filling gaps and fixing minimum areas", res.conflicts);
