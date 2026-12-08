@@ -124,9 +124,8 @@ std::unordered_map<std::string, double> NetParasitics::elmoreDelays(
     return delays;
 }
 
-void writeSpef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, const Lef& lef,
-               const DrouteResult& dr, double cap_scale) {
-    // Precompute placed pin coordinates per netlist net
+// Placed pin positions of every netlist net (ports and instance pins)
+static std::vector<std::vector<PinLoc>> collectNetPins(const Floorplan& fp, const CellNetlist& nl) {
     std::vector<std::vector<PinLoc>> net_pins(nl.netCount());
     for (const FpPin& p : fp.pins) {
         const auto& pb = nl.port_bits[p.port_bit];
@@ -166,6 +165,31 @@ void writeSpef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, co
         }
     }
 
+    return net_pins;
+}
+
+static void writeSpefHeader(std::ostream& out, const CellNetlist& nl) {
+    out << "*SPEF \"IEEE 1481-1998\"\n"
+        << "*DESIGN \"" << nl.name << "\"\n"
+        << "*DATE \"FastASIC\"\n"
+        << "*VENDOR \"FastASIC\"\n"
+        << "*PROGRAM \"fastpnr\"\n"
+        << "*VERSION \"1.0\"\n"
+        << "*DESIGN_FLOW \"PIN_CAP NONE\"\n"
+        << "*DIVIDER /\n"
+        << "*DELIMITER :\n"
+        << "*BUS_DELIMITER [ ]\n"
+        << "*T_UNIT 1 NS\n"
+        << "*C_UNIT 1 PF\n"
+        << "*R_UNIT 1 OHM\n"
+        << "*L_UNIT 1 HENRY\n\n";
+
+}
+
+void writeSpef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, const Lef& lef,
+               const DrouteResult& dr, double cap_scale) {
+    std::vector<std::vector<PinLoc>> net_pins = collectNetPins(fp, nl);
+
     // Via cut resistance lookup from tech LEF (default 20 ohm for IHP single-cut vias)
     std::vector<double> via_res(lef.layers.size(), 20.0);
     for (size_t l = 0; l + 1 < lef.layers.size(); ++l) {
@@ -192,21 +216,7 @@ void writeSpef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, co
         }
     }
 
-    out << "*SPEF \"IEEE 1481-1998\"\n"
-        << "*DESIGN \"" << nl.name << "\"\n"
-        << "*DATE \"FastASIC\"\n"
-        << "*VENDOR \"FastASIC\"\n"
-        << "*PROGRAM \"fastpnr\"\n"
-        << "*VERSION \"1.0\"\n"
-        << "*DESIGN_FLOW \"PIN_CAP NONE\"\n"
-        << "*DIVIDER /\n"
-        << "*DELIMITER :\n"
-        << "*BUS_DELIMITER [ ]\n"
-        << "*T_UNIT 1 NS\n"
-        << "*C_UNIT 1 PF\n"
-        << "*R_UNIT 1 OHM\n"
-        << "*L_UNIT 1 HENRY\n\n";
-
+    writeSpefHeader(out, nl);
     out << std::fixed << std::setprecision(6);
 
     for (const DrouteNet& dn : dr.nets) {
@@ -612,4 +622,66 @@ SpefData readSpef(std::istream& in) {
     finishNet();
     data.ms_read = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return data;
+}
+
+void writePlacementSpef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, const Lef& lef, double cap_scale) {
+    // Wire R and C per micron: the average of the signal layers' minimum-width wires (Metal2, Metal3)
+    double r_um = 0, c_um = 0;
+    int n_layers = 0;
+    for (const LefLayer& L : lef.layers)
+        if (L.type == LayerType::ROUTING && (L.name == "Metal2" || L.name == "Metal3") && L.width > 0) {
+            double w = lef.toMicrons(L.width);
+            r_um += L.res_per_sq / w;
+            c_um += L.cap_per_area * w + 2 * L.edge_cap;   // pF per um
+            n_layers++;
+        }
+    if (!n_layers) throw std::runtime_error("SPEF estimate: no Metal2/Metal3 in the tech LEF");
+    r_um /= n_layers;
+    c_um = c_um / n_layers * cap_scale;
+    std::vector<std::vector<PinLoc>> net_pins = collectNetPins(fp, nl);
+    writeSpefHeader(out, nl);
+    out << std::fixed << std::setprecision(6);
+    for (size_t net = 2; net < nl.netCount(); ++net) {
+        const auto& pins = net_pins[net];
+        if (pins.size() < 2) continue;
+        // Prim's minimum spanning tree over the pins (Manhattan distance), from the driver
+        const size_t n = pins.size();
+        size_t root = 0;
+        for (size_t k = 0; k < n; ++k) if (pins[k].is_driver) { root = k; break; }
+        std::vector<Dbu> dist(n, std::numeric_limits<Dbu>::max());
+        std::vector<int> parent(n, -1);
+        std::vector<char> in(n, 0);
+        dist[root] = 0;
+        std::vector<double> cap(n, 0.0);
+        struct Edge { size_t a, b; double ohm; };
+        std::vector<Edge> edges;
+        double total = 0;
+        for (size_t it = 0; it < n; ++it) {
+            size_t u = n;
+            for (size_t k = 0; k < n; ++k) if (!in[k] && (u == n || dist[k] < dist[u])) u = k;
+            in[u] = 1;
+            if (parent[u] >= 0) {
+                double len = lef.toMicrons(dist[u]);
+                edges.push_back({static_cast<size_t>(parent[u]), u, std::max(0.001, r_um * len)});
+                cap[u] += c_um * len / 2;
+                cap[parent[u]] += c_um * len / 2;
+                total += c_um * len;
+            }
+            for (size_t k = 0; k < n; ++k) {
+                if (in[k]) continue;
+                Dbu d = std::llabs(pins[k].x - pins[u].x) + std::llabs(pins[k].y - pins[u].y);
+                if (d < dist[k]) { dist[k] = d; parent[k] = static_cast<int>(u); }
+            }
+        }
+        out << "*D_NET " << spefEscape(nl.net_names[net], nl.vector_nets.count(static_cast<int>(net))) << " " << total << "\n*CONN\n";
+        for (const PinLoc& p : pins)
+            out << (p.is_port ? "*P " : "*I ") << p.spef_name << " " << (p.is_driver ? (p.is_port ? "I" : "O") : (p.is_port ? "O" : "I")) << "\n";
+        out << "*CAP\n";
+        int idx = 1;
+        for (size_t k = 0; k < n; ++k) if (cap[k] > 0) out << idx++ << " " << pins[k].spef_name << " " << cap[k] << "\n";
+        out << "*RES\n";
+        idx = 1;
+        for (const Edge& e : edges) out << idx++ << " " << pins[e.a].spef_name << " " << pins[e.b].spef_name << " " << e.ohm << "\n";
+        out << "*END\n\n";
+    }
 }

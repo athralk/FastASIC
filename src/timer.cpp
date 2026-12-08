@@ -684,7 +684,8 @@ public:
             auto key = std::make_pair(c.node, c.max);
             auto it = worst.find(key);
             if (it == worst.end() || c.slack < it->second) worst[key] = c.slack;
-            res.endpoints.push_back({nodeName(c.node), c.check, c.max, c.edge, c.arrival, c.required, c.slack});
+            int lp = launchClockPin(c.node * 2 + c.edge, c.max ? pred_max : pred_min);
+            res.endpoints.push_back({nodeName(c.node), c.check, c.max, c.edge, c.arrival, c.required, c.slack, nodes[c.node].inst, lp >= 0 ? nodes[lp / 2].inst : -1});
         }
         res.tns_setup = res.tns_hold = 0;
         for (const auto& [key, slack] : worst) {

@@ -105,13 +105,19 @@ Run `tests/cosim.sh` with `COSIM_NETLIST=tile.v` to simulate the final netlist a
 
 This puts `dlygate4sd3_1` delay cells in front of the flip-flop inputs that fail hold. It takes out any cell that would make setup fail.
 
-**Better: repair hold after routing, inside `fastpnr`**, from a netlist without hold cells:
+**Better: repair hold inside `fastpnr`**, from a netlist without hold cells:
 
 ```bash
-./fastpnr -tt-def tile.def -droute -sdc design.sdc -fix-hold -o tile.def -netlist-out tile.v cells.v
+./fastpnr -tt-def tile.def -droute -sdc design.sdc -cts -fix-hold -o tile.def -netlist-out tile.v cells.v
 ```
 
-This times the routed design with its real wires at the fast, typ and slow corners. Each delay cell goes in a free spot next to the flip-flop (or SRAM pin) it feeds, and only the changed nets are routed again. Hold must reach `-hold-margin` (default 50 ps) at the fast corner and 0 at typ and slow. Setup is checked at the slow corner. The summary gets one `Timing` line per corner. Delay cells added before placement are guesses about wires that don't exist yet. These ones are placed where they're needed and timed with the actual routing.
+`-cts` first rebuilds the clock tree on the placement (replacing any tree from synthesis) and moves some flip-flops' clocks to fix hold where setup has room (useful skew). Hold repair then runs in two stages:
+1. **After placement**, with each wire's delay estimated from where its pins sit. The delay cells are added, and the whole design is placed again, so they are spread like any other cell and routed with everything else. This is where nearly all of them go.
+2. **After routing**, with the real wires. Only the few that the estimate missed are added, next to the flip-flop (or SRAM pin) they feed, and only their nets are routed again.
+
+Hold must reach `-hold-margin` (default 50 ps) at the fast corner and 0 at typ and slow, in both stages. Setup is checked at the slow corner. The summary gets one `Timing` line per corner.
+
+Without `-cts` it still works, but the clock tree from synthesis knows nothing of the placement. Its clock arrival times are then far from what the estimate before routing assumes, and many more delay cells end up being added after routing, which is slow on a dense design.
 
 ### Check that two designs do the same thing
 
@@ -290,8 +296,10 @@ If the conflicts stop falling from round to round, routing is stuck. To keep the
 | `-droute` | detailed routing: every wire and via. Antenna check and repair follow: the failing nets are re-routed to a higher layer near their gates, or get a diode. Only those nets are routed again, for up to 7 rounds. |
 | `-no-antenna` | skip the antenna check and repair |
 | `-sdc FILE` | after detailed routing, time the design at the fast, typ and slow corners with the extracted wires. The summary gets setup and hold per corner. |
-| `-fix-hold` | with `-sdc`: repair hold after routing. Delay cells go next to the failing flip-flops or SRAM pins, and only their nets are routed again. Setup is kept at the slow corner. Exit code 1 if hold still fails at any corner. |
+| `-fix-hold` | with `-sdc`: repair hold, first after placement (wires estimated from the placement, then the design is placed again with the delay cells), then after routing for what is left (only those nets are routed again). Setup is kept at the slow corner. Exit code 1 if hold still fails at any corner. |
 | `-hold-margin PS` | hold slack `-fix-hold` reaches at the fast corner. Default: 50. At typ and slow it is 0. |
+| `-cts` | with `-sdc`: after placement, take out the clock buffers between the clock port and the clock pins and build a new tree on the placement: groups of at most 16 nearby clock pins, a buffer at each group's centre, repeated up to the port. With `-fix-hold`, useful skew too (some flip-flops get a later clock through small pad buffers, as far as setup allows), then delay cells for the rest. |
+| `-no-useful-skew` | with `-cts -fix-hold`: a balanced tree only; hold is left to delay cells. |
 | `-macro-place FILE` | reuse the macro placement saved in FILE when it names this netlist's macros. Otherwise choose one and write it to FILE. Pass the same file every run to keep the macros in place between runs. Any file of `Macro` lines from fastpnr's summary works. |
 | `-no-route` | stop after placement |
 | `-layers L1 L2` | signal layers. Default: `Metal2 Metal4`. |
@@ -302,10 +310,13 @@ If the conflicts stop falling from round to round, routing is stuck. To keep the
 ### Reading the summary
 
 - **`Detailed ... 0 conflicts, 0 unconnected nets`** is what you need. A conflict is a short or a spacing error. An unconnected net is an open.
+- **`N notches filled`**: same-net gaps narrower than the spacing rule that the router filled with metal (pieces facing each other across a tiny slot). Usually 0.
 - **`min-area fixes N (M left)`** is a pessimistic count. Layouts with thousands "left" have passed IHP's DRC with 0 violations. The DRC script has the final word.
-- **`Hold repair`** gives the delay cells placed, the partial re-routes, and any left out (they broke setup, or had no free spot nearby).
+- **`Clock tree`** gives the clock pins, the tree buffers and levels, the pad buffers useful skew added (and on how many registers), the hold pairs too large for skew alone, and the buffers of the old tree taken out.
+- **`Hold repair`** gives the delay cells placed, how many went in before routing and how many after it (with the partial re-routes), and any left out (they broke setup, or had no free spot nearby).
 - **`Timing <corner> setup ... hold ...`** gives the worst slack and the failing endpoints per corner, timed with the routed wires (`-sdc`).
 - **`Antenna ... 0 left`** means every gate passes the antenna rule. The line also gives the nets moved up a layer, the diodes added, the partial re-routes, and the time the antenna stage took.
+- **`Antenna left  net N: gate I/P on Metal3, ratio R (limit L); tried H layer hops, D diodes`**: one line per gate still failing, with what was tried on its net. The live log prints the same line for every failing gate in each antenna round (at most 40 per round).
 - **`Check failed: ...`** lines on stderr, with exit code 1, mean the layout is not clean.
 
 ## Sign-off scripts (KLayout, OpenROAD)
@@ -314,7 +325,7 @@ These need docker with `ghcr.io/efabless/openlane2:2.3.10`. LVS also needs `ghcr
 
 | Command | What it does |
 |---|---|
-| `tools/drc_klayout.sh routed.def` | Builds the GDS with the real cell and SRAM layouts and runs IHP's KLayout DRC deck. Prints the violations per rule. Metal density is listed separately (no metal fill yet). On a big tile, set `DRC_MODE=tiling DRC_THREADS=4` to use less memory. `DRC_KEEP=dir` keeps the report and GDS. It takes 15–30 minutes on an 8x4 tile. |
+| `tools/drc_klayout.sh routed.def` | Builds the GDS with the real cell and SRAM layouts and runs IHP's KLayout DRC deck. Prints the violations per rule. Metal density is listed separately (no metal fill yet). On a big tile, set `DRC_MODE=tiling DRC_THREADS=4` to use less memory. `DRC_KEEP=dir` keeps the report and GDS. It takes 15–30 minutes on an 8x4 tile; `DRC_WINDOW=x0,y0,x1,y1` checks one area in seconds. |
 | `tools/lvs_klayout.sh routed.def` | IHP's KLayout LVS deck. A match means there are no opens or shorts. SRAMs are black boxes. `LVS_KEEP=dir` keeps the files. |
 | `tools/gds_klayout.sh routed.def [out_dir] [--gui]` | Writes `<name>.gds`, a picture of the whole chip and a close-up. `--gui` opens KLayout instead (WSLg or an X display). |
 | `tools/timing_openroad.sh routed.def PERIOD_NS [typ\|fast\|slow]` | Extracts with OpenRCX (IHP rules) and times with OpenSTA, as an independent judge. It uses a virtual clock unless you pass `SDC=file`. `KEEP=dir` keeps the log and SPEF. |
@@ -370,6 +381,7 @@ The tests are grouped into folders:
 | `LIBRELANE_IMAGE` | `lvs_klayout.sh` | Default: `ghcr.io/librelane/librelane:3.1.0.dev3` |
 | `OPENROAD_THREADS` | OpenROAD scripts | Default: all cores |
 | `DRC_MODE`, `DRC_THREADS`, `DRC_KEEP` | `drc_klayout.sh` | `deep` (default) or `tiling`; the thread count; a folder for the results |
+| `DRC_WINDOW` | `drc_klayout.sh` | `x0,y0,x1,y1` in µm: check only that window (the layout is clipped there; violations within 1 µm of the edge are left out). A 40 µm window of an 8x4 tile takes about 20 s instead of half an hour. |
 | `LVS_KEEP`, `KEEP`, `SDC` | sign-off scripts | Keep files; constraints for `timing_openroad.sh` |
 | `FASTASIC_SLOW`, `FASTASIC_SIGNOFF`, `FASTASIC_OPENROAD` | `make test` | Turn on the extra test sections |
 | `FASTPNR_THREADS`, `FASTPNR_ASTAR_WEIGHT`, `FASTPNR_VIA_COST`, `FASTPNR_WRONG_WAY`, `FASTPNR_OTHER_LAYER`, `FASTPNR_ACCESS_PENALTY`, `FASTPNR_TOP_VIA` | `fastpnr` | Detailed-router tuning, for experiments only. The defaults are the tested ones. |

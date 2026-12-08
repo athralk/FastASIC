@@ -1731,6 +1731,67 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 }
             }
         }
+        // Same-net gaps in any direction: two pieces of this net on one routing layer that face
+        // each other (they overlap side to side) across a gap narrower than the layer's spacing
+        // leave a notch, whatever made them (wire ends, jogs, via pads, off-grid patches). The gap is
+        // filled over the span they share. Two passes, since a fill can face another piece.
+        {
+            std::vector<int> grid_of(lef.layers.size(), -1);
+            for (int l = 0; l < G.nl; ++l) grid_of[G.lef[l]] = l;
+            std::map<int, std::vector<Rect>> shapes;   // LEF layer -> this net's metal
+            for (const DrouteSegment& w : out.wires) {
+                int l = grid_of[w.layer];
+                if (l < 1) continue;
+                Dbu h = wire_half[l];   // DEF extends each end by half the width
+                shapes[w.layer].push_back({w.x0 - h, w.y0 - h, w.x1 + h, w.y1 + h});
+            }
+            for (const DrouteVia& v : out.vias) {
+                int lb = grid_of[v.bottom];
+                if (lb < 0) continue;
+                const ViaPick& vp = v.name == via1v.name ? via1v : via[lb];
+                if (lb >= 1) shapes[v.bottom].push_back({v.x + vp.bottom.x0, v.y + vp.bottom.y0, v.x + vp.bottom.x1, v.y + vp.bottom.y1});
+                if (lb + 1 < G.nl) shapes[G.lef[lb + 1]].push_back({v.x + vp.top.x0, v.y + vp.top.y0, v.x + vp.top.x1, v.y + vp.top.y1});
+            }
+            for (const auto& [layer, r] : out.patches)
+                if (grid_of[layer] >= 1) shapes[layer].push_back(r);
+            for (auto& [layer, v] : shapes) {
+                const Dbu space = lef.layers[layer].spacing;
+                for (int pass = 0; pass < 2; ++pass) {
+                    std::sort(v.begin(), v.end(), [](const Rect& a, const Rect& b) { return a.x0 < b.x0; });
+                    std::vector<Rect> fills;
+                    for (size_t i = 0; i < v.size(); ++i)
+                        for (size_t j = i + 1; j < v.size() && v[j].x0 < v[i].x1 + space; ++j) {
+                            const Rect& a = v[i];
+                            const Rect& b = v[j];
+                            Dbu y0 = std::max(a.y0, b.y0), y1 = std::min(a.y1, b.y1);   // shared span across x
+                            Dbu x0 = std::max(a.x0, b.x0), x1 = std::min(a.x1, b.x1);   // shared span across y
+                            if (y1 > y0) {
+                                Dbu g0 = std::min(a.x1, b.x1), g1 = std::max(a.x0, b.x0);
+                                if (g1 > g0 && g1 - g0 < space) fills.push_back({g0, y0, g1, y1});
+                            }
+                            if (x1 > x0) {
+                                Dbu g0 = std::min(a.y1, b.y1), g1 = std::max(a.y0, b.y0);
+                                if (g1 > g0 && g1 - g0 < space) fills.push_back({x0, g0, x1, g1});
+                            }
+                        }
+                    // a gap already covered by one piece of metal (a wire running between two
+                    // pads, say) is no notch
+                    fills.erase(std::remove_if(fills.begin(), fills.end(),
+                                               [&](const Rect& f) {
+                                                   for (const Rect& r : v)
+                                                       if (r.x0 <= f.x0 && r.x1 >= f.x1 && r.y0 <= f.y0 && r.y1 >= f.y1) return true;
+                                                   return false;
+                                               }),
+                                fills.end());
+                    if (fills.empty()) break;
+                    for (const Rect& f : fills) {
+                        out.patches.push_back({layer, f});
+                        v.push_back(f);
+                    }
+                    res.notch_fills += static_cast<long>(fills.size());
+                }
+            }
+        }
         res.vias += static_cast<long>(out.vias.size());
         // connectivity: every pin reached by one component
         std::unordered_map<Node, Node> parent_of;

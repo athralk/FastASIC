@@ -1,6 +1,7 @@
 // fastpnr: FastASIC's physical design tool: floorplan and place a gate-level netlist, write DEF.
 #include "../include/antenna.hpp"
 #include "../include/hold_fix.hpp"
+#include "../include/cts.hpp"
 #include "../include/liberty.hpp"
 #include "../include/sdc.hpp"
 #include "../include/timer.hpp"
@@ -65,6 +66,9 @@ int usage() {
               << "  -fix-hold        with -sdc: repair hold after routing (delay cells next to the failing\n"
               << "                   flip-flops, only their nets routed again; setup kept at the slow corner)\n"
               << "  -hold-margin PS  hold slack -fix-hold reaches at the fast corner (default 50; 0 at typ and slow)\n"
+              << "  -cts             with -sdc: rebuild the clock tree on the placement (replaces any tree from\n"
+              << "                   synthesis); with -fix-hold it uses useful skew first (clock concurrent optimization)\n"
+              << "  -no-useful-skew  with -cts -fix-hold: a balanced tree only, hold left to delay cells\n"
               << "  -macro-place FILE  reuse the macro placement in FILE (its \"Macro\" lines) when it names the\n"
               << "                   netlist's macros; otherwise choose one and write it there\n"
               << "  -lef-out FILE    write the design's LEF abstract (a block: size, pins, obstructions)\n"
@@ -104,7 +108,7 @@ int main(int argc, char* argv[]) {
     PlaceOptions popt;
     GrouteOptions gopt;
     std::string guide_path, macro_place_path, sdc_path;
-    bool fix_hold = false;
+    bool fix_hold = false, cts = false, useful_skew = true;
     double hold_margin = 50;
     try {
         for (int i = 1; i < argc; ++i) {
@@ -147,6 +151,8 @@ int main(int argc, char* argv[]) {
             else if (a == "-macro-place" && v) macro_place_path = argv[++i];
             else if (a == "-sdc" && v) sdc_path = argv[++i];
             else if (a == "-fix-hold") fix_hold = true;
+            else if (a == "-cts") cts = true;
+            else if (a == "-no-useful-skew") useful_skew = false;
             else if (a == "-hold-margin" && v) hold_margin = std::atof(argv[++i]);
             else if (a == "-j" && v) threads = std::max(1, std::stoi(argv[++i]));
             else if (a == "-guide" && v) guide_path = argv[++i];
@@ -162,6 +168,7 @@ int main(int argc, char* argv[]) {
         }
         if (netlist_path.empty()) return usage();
         if (fix_hold && (sdc_path.empty() || !droute)) throw std::runtime_error("-fix-hold needs -sdc and -droute");
+        if (cts && sdc_path.empty()) throw std::runtime_error("-cts needs -sdc (for the clock port and the timing)");
         if (!spef_path.empty() && (!place || !route || !droute)) {
             std::cerr << "fastpnr: -spef requires -droute with placement and routing enabled\n";
             return 2;
@@ -331,11 +338,255 @@ int main(int argc, char* argv[]) {
             if (decap) decaps = {"sg13cmos5l_decap_8", "sg13cmos5l_decap_4"};
             insertFillers(fp, lef, {"sg13cmos5l_fill_8", "sg13cmos5l_fill_4", "sg13cmos5l_fill_2", "sg13cmos5l_fill_1"}, decaps);
         };
+        // ---- Hold repair (-sdc, -fix-hold). fastpnr's netlist is bound to cells made from the LEF (no
+        // timing). For each corner, a copy is bound to that corner's Liberty cells (pins matched by name,
+        // nets unchanged) and timed. Fixes are made on such a copy by the same code as lsta -fix-hold,
+        // then replayed here: new nets, re-wired pins, delay cells placed next to what they feed.
+        // It runs after placement with wires estimated from the placement (most of the cells go in
+        // there, and are routed with everything else), then after routing with the real wires.
+        double hold_ms = 0, hold_pre_ms = 0;
+        int hold_added = 0, hold_pre = 0, hold_reverted = 0, hold_no_room = 0, hold_reroutes = 0;
+        struct CornerTiming { std::string corner; double wns_setup; int setup_fail; double wns_hold; int hold_fail; };
+        std::vector<CornerTiming> corner_timing;
+        const std::vector<std::string> names = {"fast", "typ", "slow"};
+        std::map<std::string, std::unique_ptr<Library>> L;
+        std::map<std::string, Sdc> S;
+        auto loadCorners = [&]() {
+        if (!L.empty()) return;
+        const std::string ref = pdkBase() + "/libs.ref/";
+        std::set<std::string> srams;
+        for (const auto& inst : netlist.instances)
+            if (inst.cell->name.rfind("RM_IHPSG13_", 0) == 0) srams.insert(inst.cell->name);
+        for (const std::string& c : names) {
+            const std::string cf = c == "fast" ? "fast_1p32V_m40C" : c == "slow" ? "slow_1p08V_125C" : "typ_1p20V_25C";
+            const std::string sf = c == "fast" ? "fast_1p32V_m55C" : cf;   // the SRAMs' fast corner is at -55 C
+            auto lib_c = std::make_unique<Library>(readLiberty(ref + "sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_" + cf + ".lib"));
+            for (const std::string& m : srams) {
+                Library more = readLiberty(ref + "sg13cmos5l_sram/lib/" + m + "_" + sf + ".lib");
+                for (auto& cell : more.cells) {
+                    if (lib_c->find(cell.name)) continue;
+                    lib_c->cell_index[cell.name] = static_cast<int>(lib_c->cells.size());
+                    lib_c->cells.push_back(std::move(cell));
+                }
+            }
+            S[c] = readSdc(sdc_path, lib_c->time_unit_ps, lib_c->cap_unit_ff);
+            L[c] = std::move(lib_c);
+        }
+        };
+        auto pinOf = [](const LibCell* c, const std::string& name) {
+            for (size_t k = 0; k < c->pins.size(); ++k) if (c->pins[k].name == name) return static_cast<int>(k);
+            return -1;
+        };
+        auto rebind = [&](const CellNetlist& from, const Library& to_lib) {
+            CellNetlist to = from;
+            for (auto& inst : to.instances) {
+                const LibCell* c = to_lib.find(inst.cell->name);
+                if (!c) throw std::runtime_error("cell " + inst.cell->name + " has no timing in the Liberty files");
+                std::vector<int> pn(c->pins.size(), -1);
+                for (size_t k = 0; k < inst.cell->pins.size(); ++k) {
+                    int q = pinOf(c, inst.cell->pins[k].name);
+                    if (q >= 0) pn[q] = inst.pin_net[k];
+                }
+                inst.cell = c;
+                inst.pin_net = std::move(pn);
+            }
+            return to;
+        };
+        auto timeWith = [&](const CellNetlist& n, const std::string& c, const TimerOptions& to) { return analyzeNetlistTiming(rebind(n, *L[c]), *L[c], S[c], to); };
+        // One repair pass at the given wires: returns the delay cells placed; `changed` gets the nets
+        // that gained or lost a pin
+        auto holdPass = [&](const TimerOptions& to, std::set<int>& changed) -> int {
+        auto timeAt = [&](const CellNetlist& n, const std::string& c) { return timeWith(n, c, to); };
+        // fix on a Liberty copy, corner by corner; setup judged at the slow corner
+        const size_t n0 = netlist.instances.size(), nets0 = netlist.netCount();
+        CellNetlist work = rebind(netlist, *L["fast"]);
+        int inserted = 0;
+        for (const std::string& c : names) {
+            CellNetlist here = rebind(work, *L[c]);
+            HoldFixOptions ho;
+            ho.margin_ps = c == "fast" ? hold_margin : 0.0;
+            ho.max_rounds = 4;
+            ho.setup_timer = [&](const CellNetlist& n) { return timeAt(n, "slow"); };
+            HoldFixReport hr = fixHoldViolations(here, *L[c], S[c], to, ho);
+            inserted += hr.inserted;
+            hold_reverted += hr.reverted;
+            work = std::move(here);
+        }
+        if (!inserted) return 0;
+        // replay onto this netlist: new nets, re-wired pins, new delay cells
+        for (size_t k = nets0; k < work.netCount(); ++k) netlist.addNet(work.net_names[k]);
+        for (size_t i = 0; i < n0; ++i) {
+            auto& inst = netlist.instances[i];
+            for (size_t k = 0; k < inst.cell->pins.size(); ++k) {
+                int q = pinOf(work.instances[i].cell, inst.cell->pins[k].name);
+                if (q < 0 || work.instances[i].pin_net[q] == inst.pin_net[k]) continue;
+                if (inst.pin_net[k] >= 0) changed.insert(inst.pin_net[k]);
+                inst.pin_net[k] = work.instances[i].pin_net[q];
+            }
+        }
+        // each new cell goes next to the existing cell at the end of its chain (the flip-flop)
+        std::unordered_map<int, int> load_of;   // new net -> the instance it feeds
+        for (size_t i = 0; i < work.instances.size(); ++i)
+            for (size_t k = 0; k < work.instances[i].cell->pins.size(); ++k) {
+                int n = work.instances[i].pin_net[k];
+                if (n >= static_cast<int>(nets0) && work.instances[i].cell->pins[k].dir != PinDir::OUTPUT) load_of[n] = static_cast<int>(i);
+            }
+        auto outNet = [&](int i) {
+            const auto& w = work.instances[i];
+            for (size_t k = 0; k < w.cell->pins.size(); ++k) if (w.cell->pins[k].dir == PinDir::OUTPUT) return w.pin_net[k];
+            return -1;
+        };
+        FreeSites sites(fp);
+        int placed = 0;
+        for (size_t i = n0; i < work.instances.size(); ++i) {
+            const auto& w = work.instances[i];
+            int anchor = static_cast<int>(i), anchor_net = -1;
+            for (int hop = 0; hop < 32 && anchor >= static_cast<int>(n0); ++hop) {
+                anchor_net = outNet(anchor);
+                auto it = load_of.find(anchor_net);
+                anchor = it == load_of.end() ? -1 : it->second;
+            }
+            const LibCell* cell = lib.find(w.cell->name);
+            const LefMacro* m = lef.findMacro(w.cell->name);
+            Dbu px = 0, py = 0;
+            Orient po = Orient::N;
+            bool room = anchor >= 0 && anchor < static_cast<int>(n0) && cell && m;
+            if (room) {
+                // next to the cell; for a macro (an SRAM), next to the pin it feeds
+                const FpComponent& g = fp.components[anchor];
+                Dbu gx = g.x, gy = g.y, gw = g.macro->width;
+                const auto& a = work.instances[anchor];
+                for (size_t k = 0; k < a.cell->pins.size(); ++k)
+                    if (a.pin_net[k] == anchor_net && g.macro->cls == MacroClass::BLOCK && pinCentre(g, a.cell->pins[k].name, gx, gy)) gw = 0;
+                room = sites.take(m->width, gx, gy, gw, px, py, po, 8);
+                if (std::getenv("FASTPNR_TRACE_HOLD"))
+                    fprintf(stderr, "hold cell %s -> %s (net %s) target %.2f %.2f w %.2f placed %.2f %.2f\n", w.name.c_str(), work.instances[anchor].name.c_str(),
+                            work.net_names[anchor_net].c_str(), lef.toMicrons(gx), lef.toMicrons(gy), lef.toMicrons(gw), lef.toMicrons(px), lef.toMicrons(py));
+            }
+            int in_net = -1, out_net = outNet(static_cast<int>(i));
+            for (size_t k = 0; k < w.cell->pins.size(); ++k) if (w.cell->pins[k].dir != PinDir::OUTPUT) in_net = w.pin_net[k];
+            if (!room) {
+                // no spot near the flip-flop: leave this delay out (its loads go back to its input)
+                hold_no_room++;
+                for (auto& inst : netlist.instances)
+                    for (int& n : inst.pin_net) if (n == out_net) n = in_net;
+                continue;
+            }
+            CellNetlist::Instance d;
+            d.name = w.name;
+            d.cell = cell;
+            d.pin_net.assign(cell->pins.size(), -1);
+            for (size_t k = 0; k < w.cell->pins.size(); ++k) {
+                int q = pinOf(cell, w.cell->pins[k].name);
+                if (q >= 0) d.pin_net[q] = w.pin_net[k];
+            }
+            netlist.instances.push_back(std::move(d));
+            FpComponent c;
+            c.instance = static_cast<int>(netlist.instances.size()) - 1;
+            c.macro = m;
+            c.placed = true;
+            c.x = px;
+            c.y = py;
+            c.orient = po;
+            fp.components.push_back(c);
+            if (in_net >= 0) changed.insert(in_net);
+            placed++;
+        }
+        return placed;
+        };
+        // ---- Clock tree on the placement (-cts), with useful skew when hold is repaired
+        CtsOptions copt;
+        const int max_pads = 8;
+        int cts_clock = -1;
+        CtsResult cts_res;
+        int cts_old = 0;   // buffers of the tree from synthesis
+        SkewReport skew_rep;
+        double cts_ms = 0;
+        std::unordered_map<std::string, int> skew_pads;
+        auto rebuildClock = [&]() { cts_res = buildClockTree(fp, netlist, lef, lib, cts_clock, skew_pads, copt); };
         if (place && problems.empty()) {
             progress::log("placement: started");
             pr = placeDesign(fp, netlist, lef, popt);
             progress::log("placement: done, HPWL %.0f um", pr.hpwl_final);
             for (const auto& p : checkPlacement(fp, netlist, lef)) problems.push_back(p);
+            if (cts && problems.empty()) {
+                auto tc = std::chrono::steady_clock::now();
+                loadCorners();
+                const auto& clocks = S["slow"].clocks;
+                cts_clock = clocks.empty() ? -1 : clockNet(netlist, clocks[0].sources);
+                if (cts_clock < 0) problems.push_back("-cts: the SDC clock has no source port in the netlist");
+                else {
+                    rebuildClock();
+                    cts_old = cts_res.removed;
+                    progress::log("clock tree: %d clock pins, %d buffers in %d levels (%d buffers of the old tree taken out)", cts_res.sinks, cts_res.buffers,
+                                  cts_res.levels, cts_res.removed);
+                    if (fix_hold && useful_skew) {
+                        std::map<std::string, double> pad_ps;
+                        for (const std::string& c : names) pad_ps[c] = padDelay(*L[c], copt);
+                        // rounds: time, solve, rebuild; the best round (least hold violation over the
+                        // three corners) is kept, since the worst paths move as the clocks do
+                        SkewMemory memory;
+                        std::unordered_map<std::string, int> best = skew_pads;
+                        double best_score = -1e300;
+                        for (int it = 1; it <= 6; ++it) {
+                            std::stringstream ss;
+                            writePlacementSpef(ss, fp, netlist, lef);
+                            SpefData est = readSpef(ss);
+                            TimerOptions to;
+                            to.paths = 0;
+                            to.spef = &est;
+                            TimingResult tf = timeWith(netlist, "fast", to), tt = timeWith(netlist, "typ", to), ts = timeWith(netlist, "slow", to);
+                            double score = ts.setup_violations ? -1e299 : tf.tns_hold + tt.tns_hold + ts.tns_hold;
+                            progress::log("useful skew %d: hold %.0f / %.0f / %.0f ps (%d / %d / %d failing), setup at slow %.0f ps, skew %.0f ps", it, tf.wns_hold,
+                                          tt.wns_hold, ts.wns_hold, tf.hold_violations, tt.hold_violations, ts.hold_violations, ts.wns_setup, tf.clock_skew);
+                            if (score > best_score) { best_score = score; best = skew_pads; }
+                            SkewReport rep;
+                            auto np = usefulSkew(netlist,
+                                                 {{&tf, pad_ps["fast"], true, false, hold_margin}, {&tt, pad_ps["typ"], true, false, 0.0}, {&ts, pad_ps["slow"], true, true, 0.0}},
+                                                 skew_pads, max_pads, memory, rep);
+                            skew_rep = rep;
+                            progress::log("useful skew %d: %d registers, %d pairs (%d need more than %d pads, bounds relaxed by %.1f pads); %d registers get %d pads", it,
+                                          rep.registers, rep.pairs, rep.dropped, max_pads, rep.relaxed, rep.padded, rep.pads);
+                            if (np == skew_pads) break;
+                            skew_pads = std::move(np);
+                            rebuildClock();
+                        }
+                        if (skew_pads != best) {
+                            skew_pads = best;
+                            rebuildClock();
+                            progress::log("useful skew: keeping the best round (%d registers padded)", static_cast<int>(best.size()));
+                        }
+                    }
+                }
+                cts_ms = ms(tc, std::chrono::steady_clock::now());
+            }
+            if (fix_hold && problems.empty()) {
+                // most of the hold repair: wires estimated from the placement, so the delay cells are
+                // placed before the rows are filled and routed with everything else
+                auto th = std::chrono::steady_clock::now();
+                loadCorners();
+                // passes until nothing is added: a large hold gap needs a chain of several delay cells
+                for (int pass = 1; pass <= 8; ++pass) {
+                    std::stringstream ss;
+                    writePlacementSpef(ss, fp, netlist, lef);
+                    SpefData est = readSpef(ss);
+                    TimerOptions to;
+                    to.paths = 0;
+                    to.spef = &est;
+                    std::set<int> changed;
+                    int placed = holdPass(to, changed);
+                    hold_pre += placed;
+                    progress::log("hold repair before routing, pass %d: %d delay cells placed (wires estimated from the placement)", pass, placed);
+                    if (!placed) break;
+                    // place everything again with the delay cells in the netlist: the placer spreads them
+                    // like any other cell, instead of packing them all next to the pins they feed
+                    pr = placeDesign(fp, netlist, lef, popt);
+                    progress::log("placement again with the delay cells: HPWL %.0f um", pr.hpwl_final);
+                    if (cts_clock >= 0) rebuildClock();
+                }
+                for (const auto& p : checkPlacement(fp, netlist, lef)) problems.push_back(p);
+                hold_pre_ms = ms(th, std::chrono::steady_clock::now());
+            }
             fill();
         }
         auto t3b = std::chrono::steady_clock::now();
@@ -355,11 +606,9 @@ int main(int argc, char* argv[]) {
         DrouteResult dr;
         AntennaResult ar;
         int antenna_first = 0, diodes = 0, antenna_reroutes = 0, antenna_no_room = 0, antenna_hops = 0;
-        double antenna_ms = 0, hold_ms = 0;
-        int hold_added = 0, hold_reverted = 0, hold_no_room = 0, hold_reroutes = 0;
-        struct CornerTiming { std::string corner; double wns_setup; int setup_fail; double wns_hold; int hold_fail; };
-        std::vector<CornerTiming> corner_timing;
+        double antenna_ms = 0;
         int antenna_checked = 0;
+        std::vector<std::string> antenna_left;   // one line per gate still failing
         bool detailed = routed && droute;
         if (detailed) {
             DrouteOptions dopt;
@@ -373,54 +622,10 @@ int main(int argc, char* argv[]) {
             if (const char* v = std::getenv("FASTPNR_THREADS")) dopt.threads = std::max(1, std::atoi(v));
             progress::log("detailed routing: started");
             dr = detailedRoute(fp, netlist, lef, gr, dopt);
-            // ---- Timing after routing and hold repair (-sdc, -fix-hold)
-            // The netlist here is bound to cells made from the LEF (no timing). For each corner, a copy is
-            // bound to that corner's Liberty cells (pins matched by name, nets unchanged) and timed with the
-            // parasitics of the current routing. Hold fixes are made on such a copy, by the same code as
-            // lsta -fix-hold, then replayed here: new nets, delay cells placed next to their flip-flop, and
-            // the changed nets routed again with everything else kept.
+            // ---- Timing after routing, and hold repair with the real wires: the changed nets are routed
+            // again with everything else kept
             auto holdAfterRouting = [&](auto& repairAntennas) {
-                const std::vector<std::string> names = {"fast", "typ", "slow"};
-                std::map<std::string, std::unique_ptr<Library>> L;
-                std::map<std::string, Sdc> S;
-                const std::string ref = pdkBase() + "/libs.ref/";
-                std::set<std::string> srams;
-                for (const auto& inst : netlist.instances)
-                    if (inst.cell->name.rfind("RM_IHPSG13_", 0) == 0) srams.insert(inst.cell->name);
-                for (const std::string& c : names) {
-                    const std::string cf = c == "fast" ? "fast_1p32V_m40C" : c == "slow" ? "slow_1p08V_125C" : "typ_1p20V_25C";
-                    const std::string sf = c == "fast" ? "fast_1p32V_m55C" : cf;   // the SRAMs' fast corner is at -55 C
-                    auto lib_c = std::make_unique<Library>(readLiberty(ref + "sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_" + cf + ".lib"));
-                    for (const std::string& m : srams) {
-                        Library more = readLiberty(ref + "sg13cmos5l_sram/lib/" + m + "_" + sf + ".lib");
-                        for (auto& cell : more.cells) {
-                            if (lib_c->find(cell.name)) continue;
-                            lib_c->cell_index[cell.name] = static_cast<int>(lib_c->cells.size());
-                            lib_c->cells.push_back(std::move(cell));
-                        }
-                    }
-                    S[c] = readSdc(sdc_path, lib_c->time_unit_ps, lib_c->cap_unit_ff);
-                    L[c] = std::move(lib_c);
-                }
-                auto pinOf = [](const LibCell* c, const std::string& name) {
-                    for (size_t k = 0; k < c->pins.size(); ++k) if (c->pins[k].name == name) return static_cast<int>(k);
-                    return -1;
-                };
-                auto rebind = [&](const CellNetlist& from, const Library& to_lib) {
-                    CellNetlist to = from;
-                    for (auto& inst : to.instances) {
-                        const LibCell* c = to_lib.find(inst.cell->name);
-                        if (!c) throw std::runtime_error("cell " + inst.cell->name + " has no timing in the Liberty files");
-                        std::vector<int> pn(c->pins.size(), -1);
-                        for (size_t k = 0; k < inst.cell->pins.size(); ++k) {
-                            int q = pinOf(c, inst.cell->pins[k].name);
-                            if (q >= 0) pn[q] = inst.pin_net[k];
-                        }
-                        inst.cell = c;
-                        inst.pin_net = std::move(pn);
-                    }
-                    return to;
-                };
+                loadCorners();
                 const int max_rounds = 4;
                 for (int round = 0; round <= max_rounds; ++round) {
                     std::stringstream ss;
@@ -429,12 +634,11 @@ int main(int argc, char* argv[]) {
                     TimerOptions to;
                     to.paths = 0;
                     to.spef = &spef;
-                    auto timeAt = [&](const CellNetlist& n, const std::string& c) { return analyzeNetlistTiming(rebind(n, *L[c]), *L[c], S[c], to); };
                     // where it stands at each corner (fast needs the margin, the others 0)
                     corner_timing.clear();
                     bool ok = true;
                     for (const std::string& c : names) {
-                        TimingResult t = timeAt(netlist, c);
+                        TimingResult t = timeWith(netlist, c, to);
                         double need = c == "fast" ? hold_margin : 0.0;
                         int below = 0;
                         for (const EndpointSlack& e : t.endpoints) below += e.check == "hold" && e.slack < need;
@@ -444,102 +648,8 @@ int main(int argc, char* argv[]) {
                                       t.hold_violations);
                     }
                     if (ok || !fix_hold || round == max_rounds) break;
-                    // fix on a Liberty copy, corner by corner; setup judged at the slow corner
-                    const size_t n0 = netlist.instances.size(), nets0 = netlist.netCount();
-                    CellNetlist work = rebind(netlist, *L["fast"]);
-                    int inserted = 0;
-                    for (const std::string& c : names) {
-                        CellNetlist here = rebind(work, *L[c]);
-                        HoldFixOptions ho;
-                        ho.margin_ps = c == "fast" ? hold_margin : 0.0;
-                        ho.max_rounds = 4;
-                        ho.setup_timer = [&](const CellNetlist& n) { return timeAt(n, "slow"); };
-                        HoldFixReport hr = fixHoldViolations(here, *L[c], S[c], to, ho);
-                        inserted += hr.inserted;
-                        hold_reverted += hr.reverted;
-                        work = std::move(here);
-                    }
-                    if (!inserted) break;
-                    // replay onto this netlist: new nets, re-wired pins, new delay cells
-                    for (size_t k = nets0; k < work.netCount(); ++k) netlist.addNet(work.net_names[k]);
                     std::set<int> changed;
-                    for (size_t i = 0; i < n0; ++i) {
-                        auto& inst = netlist.instances[i];
-                        for (size_t k = 0; k < inst.cell->pins.size(); ++k) {
-                            int q = pinOf(work.instances[i].cell, inst.cell->pins[k].name);
-                            if (q < 0 || work.instances[i].pin_net[q] == inst.pin_net[k]) continue;
-                            if (inst.pin_net[k] >= 0) changed.insert(inst.pin_net[k]);
-                            inst.pin_net[k] = work.instances[i].pin_net[q];
-                        }
-                    }
-                    // each new cell goes next to the existing cell at the end of its chain (the flip-flop)
-                    std::unordered_map<int, int> load_of;   // new net -> the instance it feeds
-                    for (size_t i = 0; i < work.instances.size(); ++i)
-                        for (size_t k = 0; k < work.instances[i].cell->pins.size(); ++k) {
-                            int n = work.instances[i].pin_net[k];
-                            if (n >= static_cast<int>(nets0) && work.instances[i].cell->pins[k].dir != PinDir::OUTPUT) load_of[n] = static_cast<int>(i);
-                        }
-                    auto outNet = [&](int i) {
-                        const auto& w = work.instances[i];
-                        for (size_t k = 0; k < w.cell->pins.size(); ++k) if (w.cell->pins[k].dir == PinDir::OUTPUT) return w.pin_net[k];
-                        return -1;
-                    };
-                    FreeSites sites(fp);
-                    int placed = 0;
-                    for (size_t i = n0; i < work.instances.size(); ++i) {
-                        const auto& w = work.instances[i];
-                        int anchor = static_cast<int>(i), anchor_net = -1;
-                        for (int hop = 0; hop < 32 && anchor >= static_cast<int>(n0); ++hop) {
-                            anchor_net = outNet(anchor);
-                            auto it = load_of.find(anchor_net);
-                            anchor = it == load_of.end() ? -1 : it->second;
-                        }
-                        const LibCell* cell = lib.find(w.cell->name);
-                        const LefMacro* m = lef.findMacro(w.cell->name);
-                        Dbu px = 0, py = 0;
-                        Orient po = Orient::N;
-                        bool room = anchor >= 0 && anchor < static_cast<int>(n0) && cell && m;
-                        if (room) {
-                            // next to the cell; for a macro (an SRAM), next to the pin it feeds
-                            const FpComponent& g = fp.components[anchor];
-                            Dbu gx = g.x, gy = g.y, gw = g.macro->width;
-                            const auto& a = work.instances[anchor];
-                            for (size_t k = 0; k < a.cell->pins.size(); ++k)
-                                if (a.pin_net[k] == anchor_net && g.macro->cls == MacroClass::BLOCK && pinCentre(g, a.cell->pins[k].name, gx, gy)) gw = 0;
-                            room = sites.take(m->width, gx, gy, gw, px, py, po, 8);
-                            if (std::getenv("FASTPNR_TRACE_HOLD"))
-                                fprintf(stderr, "hold cell %s -> %s (net %s) target %.2f %.2f w %.2f placed %.2f %.2f\n", w.name.c_str(), work.instances[anchor].name.c_str(),
-                                        work.net_names[anchor_net].c_str(), lef.toMicrons(gx), lef.toMicrons(gy), lef.toMicrons(gw), lef.toMicrons(px), lef.toMicrons(py));
-                        }
-                        int in_net = -1, out_net = outNet(static_cast<int>(i));
-                        for (size_t k = 0; k < w.cell->pins.size(); ++k) if (w.cell->pins[k].dir != PinDir::OUTPUT) in_net = w.pin_net[k];
-                        if (!room) {
-                            // no spot near the flip-flop: leave this delay out (its loads go back to its input)
-                            hold_no_room++;
-                            for (auto& inst : netlist.instances)
-                                for (int& n : inst.pin_net) if (n == out_net) n = in_net;
-                            continue;
-                        }
-                        CellNetlist::Instance d;
-                        d.name = w.name;
-                        d.cell = cell;
-                        d.pin_net.assign(cell->pins.size(), -1);
-                        for (size_t k = 0; k < w.cell->pins.size(); ++k) {
-                            int q = pinOf(cell, w.cell->pins[k].name);
-                            if (q >= 0) d.pin_net[q] = w.pin_net[k];
-                        }
-                        netlist.instances.push_back(std::move(d));
-                        FpComponent c;
-                        c.instance = static_cast<int>(netlist.instances.size()) - 1;
-                        c.macro = m;
-                        c.placed = true;
-                        c.x = px;
-                        c.y = py;
-                        c.orient = po;
-                        fp.components.push_back(c);
-                        if (in_net >= 0) changed.insert(in_net);
-                        placed++;
-                    }
+                    int placed = holdPass(to, changed);
                     hold_added += placed;
                     for (const auto& p : checkPlacement(fp, netlist, lef)) progress::log("hold repair: placement problem: %s", p.c_str());
                     if (!placed) break;
@@ -569,6 +679,17 @@ int main(int argc, char* argv[]) {
             std::vector<DrouteOptions::HopSpot> hop_spots;
             // only_first: the nets to check in the first round (nullptr: all); after a partial re-route
             // only the nets it changed can have changed
+            // what was tried on each net, for the logs and the summary
+            std::unordered_map<int, std::pair<int, int>> antenna_tried;   // net -> (layer hops, diodes)
+            auto antennaLine = [&](const AntennaViolation& v) {
+                const auto& inst = netlist.instances[v.instance];
+                auto t = antenna_tried.count(v.net) ? antenna_tried[v.net] : std::make_pair(0, 0);
+                char buf[600];
+                snprintf(buf, sizeof buf, "net %s: gate %s/%s on %s, ratio %.0f (limit %.0f); tried %d layer hop%s, %d diode%s", netlist.net_names[v.net].c_str(),
+                         inst.name.c_str(), inst.cell->pins[v.pin].name.c_str(), lef.layers[v.layer].name.c_str(), v.ratio, v.limit, t.first, t.first == 1 ? "" : "s",
+                         t.second, t.second == 1 ? "" : "s");
+                return std::string(buf);
+            };
             auto repairAntennas = [&](const std::vector<int>* only_first) {
             size_t last = SIZE_MAX;
             int stuck = 0;
@@ -576,9 +697,13 @@ int main(int argc, char* argv[]) {
                 ar = checkAntennas(fp, netlist, lef, dr, antenna_scale, round ? &dr.rerouted : only_first);
                 progress::log("antenna: %zu violations on %d nets (%d nets checked)", ar.violations.size(), ar.nets_failing, ar.nets_checked);
                 if (round == 0 && !only_first) { antenna_first = static_cast<int>(ar.violations.size()); antenna_checked = ar.nets_checked; }
-                if (ar.violations.empty() || round == max_rounds - 1) break;
+                // every failing gate, at most 40 per round
+                for (size_t k = 0; k < ar.violations.size() && k < 40; ++k) progress::log("antenna:   %s", antennaLine(ar.violations[k]).c_str());
+                if (ar.violations.size() > 40) progress::log("antenna:   ... and %zu more", ar.violations.size() - 40);
+                if (ar.violations.empty()) break;
+                if (round == max_rounds - 1) { progress::log("antenna: giving up after %d rounds", max_rounds); break; }
                 stuck = ar.violations.size() >= last ? stuck + 1 : 0;
-                if (stuck >= 2) break;
+                if (stuck >= 2) { progress::log("antenna: giving up, 2 rounds without fewer violations"); break; }
                 last = ar.violations.size();
                 std::vector<AntennaViolation> need_diode;
                 std::unordered_set<int> again;
@@ -588,7 +713,7 @@ int main(int argc, char* argv[]) {
                     again.insert(v.net);
                     bool fresh = !hop.count(v.net) || hopped_now.count(v.net);
                     if (v.layer < top_layer && fresh) {
-                        if (hopped_now.insert(v.net).second) hops++;
+                        if (hopped_now.insert(v.net).second) { hops++; antenna_tried[v.net].first++; }
                         hop[v.net] = std::max(hop.count(v.net) ? hop[v.net] : -1, v.layer);
                         const FpComponent& g = fp.components[v.instance];
                         hop_spots.push_back({v.net, v.layer, g.x + g.macro->width / 2, g.y + g.macro->height / 2});
@@ -598,7 +723,13 @@ int main(int argc, char* argv[]) {
                 }
                 int no_room = 0, added = 0;
                 if (!need_diode.empty()) {
+                    size_t before = netlist.instances.size();
                     added = insertAntennaDiodes(fp, netlist, lef, lib, need_diode, "sg13cmos5l_antennanp", no_room);
+                    // count the diodes per net: a new diode instance's pin is on the net it protects
+                    for (size_t i = before; i < netlist.instances.size(); ++i)
+                        for (int n : netlist.instances[i].pin_net)
+                            if (n >= 2) antenna_tried[n].second++;
+                    if (no_room) progress::log("antenna:   %d gates had no free spot for a diode nearby", no_room);
                     antenna_no_room += no_room;
                     diodes += added;
                     if (added) fill();
@@ -628,6 +759,8 @@ int main(int argc, char* argv[]) {
                     if (c.hold_fail) problems.push_back(std::to_string(c.hold_fail) + " hold violations left at the " + c.corner + " corner");
             if (antenna && !ar.violations.empty())
                 problems.push_back(std::to_string(ar.violations.size()) + " antenna violations left on " + std::to_string(ar.nets_failing) + " nets");
+            if (antenna)
+                for (const auto& v : ar.violations) antenna_left.push_back(antennaLine(v));
             if (dr.conflicts) problems.push_back(std::to_string(dr.conflicts) + " detailed-routing conflicts left (" + std::to_string(dr.shorts) + " shorts, the rest spacing)");
             if (dr.unrouted) problems.push_back(std::to_string(dr.unrouted) + " nets not fully connected");
         }
@@ -706,19 +839,25 @@ int main(int argc, char* argv[]) {
             if (detailed) {
                 std::cout << std::setprecision(0) << "Detailed    " << dr.nets.size() << " nets, " << dr.wirelength_um << " um of wire, " << dr.vias << " vias, "
                           << dr.iterations << " negotiation rounds; " << dr.conflicts << " conflicts, " << dr.unrouted << " unconnected nets, "
-                          << dr.pins_without_access << " pins without access, min-area fixes " << dr.min_area_fixes << " (" << dr.min_area_left << " left)\n"
+                          << dr.pins_without_access << " pins without access, min-area fixes " << dr.min_area_fixes << " (" << dr.min_area_left << " left), " << dr.notch_fills << " notches filled\n"
                           << std::setprecision(1) << "            time " << ms(t3c, t3d) << " ms (setup " << dr.ms_setup << ", route " << dr.ms_route << ", finish "
                           << dr.ms_finish << ")\n";
                 if (dr.conflicts) std::cout << "Note        " << dr.shorts << " of the " << dr.conflicts << " conflicts are shorts (two nets on one node; DRC cannot see them)\n";
                 for (const auto& n : dr.notes) std::cout << "Note        " << n << "\n";
+                for (const auto& line : antenna_left) std::cout << "Antenna left  " << line << "\n";
                 if (antenna)
                     std::cout << std::setprecision(1) << "Antenna     " << antenna_checked << " nets checked: " << antenna_first << " violations, " << antenna_hops
                               << " nets moved up a layer, " << diodes << " diodes inserted (" << antenna_reroutes << " re-routes), " << ar.violations.size()
                               << " left, " << antenna_ms / 1000 << " s"
                               << (antenna_no_room ? ", " + std::to_string(antenna_no_room) + " gates had no room for a diode" : std::string()) << "\n";
+                if (cts_clock >= 0)
+                    std::cout << std::setprecision(1) << "Clock tree  " << cts_res.sinks << " clock pins, " << cts_res.buffers << " buffers in " << cts_res.levels << " levels, "
+                              << cts_res.pads << " pad buffers for useful skew (" << skew_rep.padded << " registers, " << skew_rep.dropped
+                              << " hold pairs need delay cells too), " << cts_old << " old buffers taken out, " << cts_ms / 1000 << " s\n";
                 if (fix_hold)
-                    std::cout << std::setprecision(1) << "Hold repair " << hold_added << " delay cells placed (" << hold_reroutes << " re-routes), " << hold_reverted
-                              << " left out because they broke setup, " << hold_no_room << " with no room nearby, " << hold_ms / 1000 << " s\n";
+                    std::cout << std::setprecision(1) << "Hold repair " << hold_pre + hold_added << " delay cells placed (" << hold_pre << " before routing, "
+                              << hold_added << " after it in " << hold_reroutes << " re-routes), " << hold_reverted << " left out because they broke setup, " << hold_no_room
+                              << " with no room nearby, " << (hold_pre_ms + hold_ms) / 1000 << " s\n";
                 for (const auto& c : corner_timing)
                     std::cout << std::setprecision(0) << "Timing      " << std::left << std::setw(5) << c.corner << std::right << " setup " << c.wns_setup << " ps ("
                               << c.setup_fail << " failing), hold " << c.wns_hold << " ps (" << c.hold_fail << " failing)\n";

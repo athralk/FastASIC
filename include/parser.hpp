@@ -2,6 +2,7 @@
 #include "lexer.hpp"
 #include "ast.hpp"
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // Turns tokens into a Module syntax tree. It only checks syntax: names, widths
@@ -34,6 +35,7 @@ class VerilogParser {
     std::vector<Connection> parseConnections(bool allow_empty);
     Module parseModule();
     StmtPtr parseStatement();
+    void renameLocals(Stmt& s, const std::unordered_map<std::string, std::string>& m);
     StmtPtr parseProceduralAssign(bool allow_nonblocking);
     bool isKeyword(const std::string& word) const;
     void rejectUnsupportedKeyword(const Token& token) const;

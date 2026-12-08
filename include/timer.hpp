@@ -47,6 +47,8 @@ struct EndpointSlack {
     bool max = true;
     Edge edge = RISE;
     double arrival = 0, required = 0, slack = 0;
+    int inst = -1;     // the capturing instance (-1: an output port)
+    int launch = -1;   // the instance whose clock launched the worst path here (-1: an input port)
 };
 
 struct TimingResult {

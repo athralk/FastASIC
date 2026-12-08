@@ -1,12 +1,12 @@
 # Step 5: Physical design (floorplan → placement → routing)
 
-Files: `lef.cpp`, `floorplan.cpp`, `place.cpp`, `groute.cpp`, `droute.cpp`, `antenna.cpp`, `spef.cpp`, `def.cpp`, `fastpnr_main.cpp`, and `include/progress.hpp` for the live log.
+Files: `lef.cpp`, `floorplan.cpp`, `place.cpp`, `cts.cpp`, `groute.cpp`, `droute.cpp`, `antenna.cpp`, `spef.cpp`, `def.cpp`, `fastpnr_main.cpp`, and `include/progress.hpp` for the live log.
 Check scripts: `tools/check_def_openroad.sh`, `tools/compare_place_openroad.sh`, `tools/compare_groute_openroad.sh`, `tools/compare_droute_openroad.sh`, `tools/drc_klayout.sh`, `tools/lvs_klayout.sh`, `tools/gds_klayout.sh`, `tools/timing_openroad.sh`. Every option of `fastpnr` and of these scripts is listed in [COMMANDS.md](../COMMANDS.md).
 
 `fastpnr` turns a gate-level cell netlist into a routed layout. **The floorplan, placement, global routing and detailed routing (`-droute`) are done.** The routed designs pass IHP's own DRC and LVS decks, SRAM designs included.
 
 ```
-cell netlist + LEF ── floorplan ── placement ── fillers ── global routing ── detailed routing ── antenna repair ── routed DEF
+cell netlist + LEF ── floorplan ── placement ── clock tree, hold (-cts, -fix-hold) ── fillers ── global routing ── detailed routing ── antenna repair ── routed DEF
                          │ (a tile: macros placed by connectivity)                                       ├── SPEF
                          └─ Tiny Tapeout template                                                          ├── final netlist
                                                                                                            └── LEF abstract
@@ -17,7 +17,8 @@ cell netlist + LEF ── floorplan ── placement ── fillers ── globa
 - each global-routing round, with the overflow left
 - the start of detailed routing's first pass, and a line every 3 seconds while a pass is running
 - each detailed-routing round, with the conflicts left
-- each antenna repair
+- each antenna round, with every failing gate: net, gate, layer, ratio against the limit, and what was tried on that net
+- the clock tree and each round of useful skew
 
 The lines come from `include/progress.hpp`. For example:
 
@@ -329,6 +330,7 @@ A stalled negotiation also reroutes the nets within a few nodes of each conflict
 - Same-net nodes next to each other are joined.
 - Short wire pieces are extended to the minimum-area rule.
 - Two pieces of one net on a track that come closer than the spacing (via pads and off-grid patches alike) are bridged at pad width, so no notch is left.
+- Then every pair of pieces of one net on a routing layer is checked in both directions: wire ends, wrong-way jogs, via pads and off-grid patches alike. Where two of them face each other across a gap narrower than the layer's spacing, and no single piece already covers the gap, the gap is filled over the span they share. The along-the-track bridging above misses cases like an off-grid pin patch sticking out 0.02 µm past its wire, 0.04 µm below a jog of the same net: IHP's DRC flags that as an `M2.b` notch. The summary's `notches filled` counts these fills; on the test designs it is 0.
 - Filler cells close every gap in the rows, keeping the N-wells legal.
 - Top-level VDD and VSS pins go on the TopMetal1 straps.
 
@@ -357,23 +359,73 @@ TritonRoute uses fewer vias and slightly less wire. Part of the difference is th
 
 **Memory.** Each detailed-routing thread has its own search workspace over the whole grid, about 14 bytes per node. On a 6x4 Tiny Tapeout tile that is about 250 MB per thread, so `-j 16` would need about 4 GB. The threads are therefore capped to fit in `FASTPNR_WORKSPACE_MB` (default 1536), and a note says so.
 
-## Timing and hold repair after routing (`-sdc`, `-fix-hold`)
+## Clock tree (`cts.cpp`, `-cts`)
 
-With `-sdc FILE`, after detailed routing and antenna repair, fastpnr times the design at the fast, typ and slow corners with the wires it just routed. With `-fix-hold`, it then repairs hold. Before placement, the wires don't exist yet, so delay cells added then are guesses. Here they're placed where they're needed and timed with the real routing.
+Synthesis can build a clock tree (`lsta -cts`), but without placement: its groups of flip-flops are netlist order, so one buffer can drive flip-flops at opposite ends of the tile. The clock then reaches flip-flops at very different times, and an estimate of the wires before routing gets those times wrong. `-cts` rebuilds the tree once the cells are placed.
+
+**The tree.**
+1. Starting at the clock port, every buffer on the clock network is taken out. Every other load is a clock pin: a flip-flop's or an SRAM's.
+2. The clock pins are split into groups of at most 16 nearby pins. The set is split in two across its wider side, again and again, with the halves sized so that both fill whole groups.
+3. Each group gets a `buf_8` at its centre, in the nearest free spot. The buffers are grouped the same way, with `buf_16`s, until the clock port drives at most 16.
+4. Every clock pin then sits behind the same number of buffers, so the clock arrives at nearly the same time everywhere.
+
+**Useful skew** (with `-fix-hold`, unless `-no-useful-skew`). This is the idea behind Cadence's clock concurrent optimization: the clock times are chosen from the timing, not just balanced. A flip-flop that receives data too soon (a hold failure) can have its clock come *earlier* than the flip-flop sending the data, if setup has room. That fixes hold without any delay cell.
+- **Pads.** A later clock is made with small `buf_2` pad buffers between a leaf buffer and some of its clock pins. The leaf groups depend only on position, so they stay put when the pads change.
+- **Constraints.** The three corners are timed with wires estimated from the placement. The timer reports, for every check, which instance launched the worst path into it. A pair launch i → capture j gives one difference constraint on the pad counts p:
+  - hold: `p_j − p_i ≤ (hold slack − target) / pad delay + current difference`
+  - setup: `p_i − p_j ≤ setup slack / pad delay + current difference`
+
+  Hold uses the fast and typ corners (and slow), setup the slow corner. Each corner uses its own pad delay, from the Liberty tables.
+- **Solving.** A system of difference constraints is a shortest-path problem: with y = −p, each constraint is an edge, and Bellman–Ford from a node standing for the ports gives the fewest pads that meet them all, between 0 and 8 per pin. When the constraints conflict, every hold bound is relaxed by the same amount, the smallest that works (a binary search). That maximises the worst hold slack, as in Fishburn's clock skew scheduling. A pair needing more than 8 pads gets 8, and delay cells do the rest.
+- **Rounds.** Moving clocks changes which path is the worst into each flip-flop. So the tree is rebuilt and timed again, up to 6 rounds. Every pair measured in any round stays in the system, and the round with the least total hold violation is kept.
+
+Then the hold repair below adds delay cells for what is left.
+
+**Results on the 6x2 three-SRAM tile** (`-sdc -fix-hold`, default margin):
+
+| | Delay cells | Of them after routing | Clock buffers |
+|---|---|---|---|
+| no `-cts` | 228 | 4 | 2 (from synthesis) |
+| `-cts -no-useful-skew` | 218 | 0 | 3 |
+| `-cts` | 118 | 0 | 3 + 47 pads |
+
+Before useful skew, hold at the fast corner starts at −410 ps. After it, the worst left for delay cells is −93 ps. Those are mostly the SRAM data inputs: the SRAM holds its inputs long after its clock edge, more than 8 pads can cover. Setup still passes at every corner.
+
+On a dense tile with thousands of flip-flops, the clock built on the placement made the estimate before routing close enough that the repair after routing needed a few dozen delay cells instead of hundreds.
+
+## Timing and hold repair (`-sdc`, `-fix-hold`)
+
+With `-sdc FILE`, after detailed routing and antenna repair, fastpnr times the design at the fast, typ and slow corners with the wires it just routed. With `-fix-hold`, it repairs hold in two stages:
+1. **After placement**, with estimated wires (see below). Nearly all the delay cells go in here, and they are routed with everything else in the one full route.
+2. **After routing**, with the real wires, for what the estimate missed. Only those nets are routed again.
+
+**Why two stages.** At first the repair ran only after routing. On a dense tile that needed thousands of delay cells, they had to be squeezed into the gaps left between finished wires, and their nets threaded through wires that stayed put. The router could not untangle that: the conflicts stayed above 200,000 round after round. Adding them before routing avoids it.
+
+**Wires before routing** (`writePlacementSpef`). Each net is estimated as a minimum spanning tree over its placed pins (Prim's algorithm, Manhattan distance). Each tree edge gets the average Metal2/Metal3 resistance and capacitance per µm, with the same 1.35 coupling factor as the real extraction. This is the idea behind OpenROAD's `estimate_parasitics -placement`.
+
+**The stage before routing**, repeated until a pass adds nothing (at most 8 passes):
+1. Estimate the wires and run one repair pass (below). A large hold gap needs a chain of several delay cells, so one pass is not always enough.
+2. Place the whole design again with the delay cells in the netlist. The placer spreads them like any other cell. Placing them next to the pins they feed instead packed them into the rows beside the SRAM pins, and routing there took minutes.
 
 **Timing the routed design.** fastpnr's netlist is bound to cells made from the LEF, which have shapes but no timing. For each corner:
 - A copy of the netlist is bound to that corner's Liberty cells, the standard cells plus the SRAMs in the netlist. Pins are matched by name, and nets keep their numbers.
 - The current routing is extracted to SPEF in memory.
 - lsta's timer runs on the copy with that SPEF.
 
-**One repair round:**
+**One repair pass** (the same code in both stages):
 1. Each corner, from fast to typ to slow, runs `fixHoldViolations`, the code behind `lsta -fix-hold`, on the Liberty copy. A `dlygate4sd3_1` goes in front of every data pin whose hold slack is below the target: `-hold-margin` at fast (default 50 ps), 0 at typ and slow. A delay cell that makes setup fail at the **slow** corner is taken out again.
 2. The edits are replayed onto fastpnr's netlist: new nets, re-wired flip-flop pins, new delay cells.
 3. Each new delay cell goes in the nearest free spot, up to 8 rows away, to the cell at the end of its chain. For an SRAM, that is next to the pin it feeds, not the SRAM's corner, since an SRAM is hundreds of µm wide. A cell with no free spot is left out and its pin reconnected.
-4. The fillers are redone. Only the nets that gained or lost a pin, and the new nets, are routed again (`DrouteOptions::keep`). Antenna repair then runs on just those nets.
-5. The rounds repeat, up to 4 times, until hold is met at every corner.
+4. After routing only: the fillers are redone. Only the nets that gained or lost a pin, and the new nets, are routed again (`DrouteOptions::keep`). Antenna repair then runs on just those nets. These rounds repeat, up to 4 times, until hold is met at every corner.
 
-On the 6x2 three-SRAM tile, synthesised without hold cells, hold starts at −444 / −542 / −754 ps (fast / typ / slow, 95 / 53 / 37 failing endpoints). Most are SRAM data inputs. 202 delay cells in 2 partial re-routes bring it to +53 / +209 / +451 ps in 5 s. Setup still passes at every corner, and the result has 0 conflicts, 0 opens and 0 antenna violations.
+On the 6x2 three-SRAM tile, synthesised without hold cells, hold starts at −444 / −542 / −754 ps (fast / typ / slow, 95 / 53 / 37 failing endpoints). Most are SRAM data inputs. 228 delay cells bring it to +53 / +190 / +409 ps: 224 before routing and 4 after it. The whole run takes 5.2 s, against 12 s when all the cells were added after routing. Setup still passes at every corner, and the result has 0 conflicts, 0 opens and 0 antenna violations.
+
+A higher target makes the same tile need many more cells, which shows the difference:
+
+| `-hold-margin` | Repair after routing only | Two stages |
+|---|---|---|
+| 600 ps | 467 cells, 2 re-routes, 14.7 s in all | 492 before routing + 4 after, 4.2 s |
+| 2000 ps | still negotiating after 280 s (conflicts swinging between 22 and 2,708) | 1,227 before routing, 0 after, 3.8 s |
 
 **Nets without guides.** The new nets have no global-routing guide, and the cells near an SRAM's pins fill up, so a delay cell can land some way from its pin. Its net's search window is then long and thin, and can be blocked by an obstacle. The router now widens such a window step by step (4 gcells, then 16) before it searches the whole grid. On the 6x2 tile, that took hold repair from 109 s to 5 s, because the 115 full-grid searches went away.
 

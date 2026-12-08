@@ -47,6 +47,7 @@ struct NetDecl {
     bool is_reg = false;       // output reg
     bool is_signed = false;    // input signed [7:0] a
     ExprPtr first, last;       // reg [7:0] mem [first:last]: a memory
+    bool block_local = false;  // declared inside a named block: nothing outside it can read it
 };
 
 struct ParamDecl {
@@ -55,6 +56,7 @@ struct ParamDecl {
     size_t line = 0;
     bool is_local = false;   // localparam: cannot be overridden by an instance
     ExprPtr msb, lsb;        // parameter [msb:lsb] NAME: the value is truncated to that width
+    bool is_signed = false;  // parameter signed [..] NAME, or parameter integer NAME (signed [31:0])
 };
 
 // One port connection or parameter override of an instance: .name(expr), or positional
@@ -117,6 +119,7 @@ struct AlwaysBlock {
     bool star = false;                       // @* / @(*)
     std::vector<EdgeEvent> events;
     StmtPtr body;
+    bool initial = false;                    // an initial block (kept as @* here; see the elaborator)
 };
 
 // function [7:0] f(input [7:0] a); ... endfunction   /   task t; input a; output b; ... endtask

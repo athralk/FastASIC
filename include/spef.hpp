@@ -41,6 +41,10 @@ struct SpefData {
 void writeSpef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, const Lef& lef,
                const DrouteResult& dr, double cap_scale = 1.35);
 
+// Before routing: each net estimated as a minimum spanning tree over its placed pins, with the
+// average Metal2/Metal3 wire R and C per micron (like OpenROAD's estimate_parasitics -placement)
+void writePlacementSpef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, const Lef& lef, double cap_scale = 1.35);
+
 // Read wire parasitics and retain the RC network for reduction with timing-corner pin loads.
 SpefData readSpef(const std::string& path);
 SpefData readSpef(std::istream& in);

@@ -29,6 +29,8 @@ class Preprocessor {
     }
 
     std::string findInclude(const std::string& name, const std::string& from) const {
+        // an absolute path is used as it is
+        if (!name.empty() && name[0] == '/') return std::ifstream(name).good() ? name : "";
         std::vector<std::string> dirs;
         size_t slash = from.rfind('/');
         dirs.push_back(slash == std::string::npos ? "." : from.substr(0, slash));

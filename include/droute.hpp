@@ -81,6 +81,7 @@ struct DrouteResult {
     int unrouted = 0;               // nets with a pin that could not be reached
     int pins_without_access = 0;
     int min_area_fixes = 0, min_area_left = 0;
+    long notch_fills = 0;           // same-net gaps narrower than the spacing, filled with metal
     double wirelength_um = 0;
     long vias = 0;
     double ms_setup = 0, ms_route = 0, ms_finish = 0;

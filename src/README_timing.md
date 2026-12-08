@@ -20,7 +20,7 @@ lsta works on any flat gate-level netlist: our own, Yosys's or OpenLane's. Its r
 - recovery and removal for asynchronous resets
 - output delays at the ports
 
-**Reports.** Worst slack, total negative slack, the worst paths in OpenSTA's format, and the maximum clock frequency.
+**Reports.** For every check, the instance that launched its worst path (used by `fastpnr -cts` for useful skew). Worst slack, total negative slack, the worst paths in OpenSTA's format, and the maximum clock frequency.
 
 **Clocks.**
 - An ideal clock arrives everywhere at once.
@@ -44,7 +44,7 @@ It reads the usual SDC commands:
 
 ## Clock tree (`clock_tree.cpp`)
 
-`lsta -cts BUF` builds a balanced tree of clock buffers before timing. No buffer drives more than the given fanout. It doesn't use placement yet, so the tree balances fanout, not wire length.
+`lsta -cts BUF` builds a balanced tree of clock buffers before timing. No buffer drives more than the given fanout. It doesn't use placement, so the tree balances fanout, not wire length. `fastpnr -cts` rebuilds the tree on the placement, with useful skew: see [README_physical.md](README_physical.md#clock-tree-ctscpp--cts).
 
 ## Wire delay after routing (`spef.cpp`, `-spef`)
 
@@ -72,7 +72,7 @@ On the Tiny Tapeout counter with a 600 ps hold uncertainty:
 - Setup still passes at the slow corner.
 - The netlist co-simulates against the RTL.
 
-**Inside `fastpnr`, after routing** (`fastpnr -sdc design.sdc -fix-hold`), the same code runs on the routed design. See [README_physical.md](README_physical.md#timing-and-hold-repair-after-routing--sdc--fix-hold). There, setup is judged at the slow corner by a second timer (`HoldFixOptions::setup_timer`), not at the fast corner where hold is checked.
+**Inside `fastpnr`** (`fastpnr -sdc design.sdc -fix-hold`), the same code runs twice: after placement with wires estimated from the placement, then on the routed design. See [README_physical.md](README_physical.md#timing-and-hold-repair--sdc--fix-hold). There, setup is judged at the slow corner by a second timer (`HoldFixOptions::setup_timer`), not at the fast corner where hold is checked.
 
 This repair is separate from the structural one in synthesis (`--map delay`), which pads short flop-to-flop paths without timing them.
 
