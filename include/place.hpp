@@ -14,6 +14,7 @@ struct PlaceOptions {
     int max_net_degree = 100;      // larger nets (clocks, resets) are ignored by global placement
     bool detailed = true;
     int detailed_passes = 6;
+    bool progress = false;
 };
 
 struct PlaceResult {

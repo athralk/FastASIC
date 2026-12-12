@@ -2,13 +2,15 @@
 // with A* maze routing, then layer assignment
 #include "../include/groute.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
-#include <queue>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -66,8 +68,45 @@ struct Net {
     int netlist_net;
     std::vector<PinNode> pins;
     std::vector<int> cells;   // distinct pin gcells
+    std::vector<int> ordered; // pin gcells in Prim MST order (precomputed once)
     int bx0, by0, bx1, by1;   // bounding box in gcells
     std::vector<int> edges;   // routed 2D edges
+};
+
+struct GrouteMinHeap {
+    struct Entry { float f; int s; };
+    std::vector<Entry> h;
+    void clear() { h.clear(); }
+    bool empty() const { return h.empty(); }
+    void push(float f, int s) {
+        size_t i = h.size();
+        h.push_back({f, s});
+        while (i > 0) {
+            size_t p = (i - 1) >> 1;
+            if (h[p].f <= f) break;
+            h[i] = h[p];
+            i = p;
+        }
+        h[i] = {f, s};
+    }
+    Entry pop() {
+        Entry top = h[0];
+        Entry last = h.back();
+        h.pop_back();
+        if (!h.empty()) {
+            size_t n = h.size(), i = 0;
+            for (;;) {
+                size_t l = (i << 1) + 1;
+                if (l >= n) break;
+                size_t c = (l + 1 < n && h[l + 1].f < h[l].f) ? l + 1 : l;
+                if (last.f <= h[c].f) break;
+                h[i] = h[c];
+                i = c;
+            }
+            h[i] = last;
+        }
+        return top;
+    }
 };
 
 } // namespace
@@ -306,9 +345,10 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
         }
         for (int c : path) addCell(c);
     };
-    // Prim order: each next pin is the one closest to the tree so far
+    // Prim order: each next pin is the one closest to the tree so far (precomputed once per net)
     auto primOrder = [&](const Net& net) {
         std::vector<int> out;
+        out.reserve(net.cells.size());
         std::vector<int> rest = net.cells;
         out.push_back(rest.front());
         rest.erase(rest.begin());
@@ -326,11 +366,12 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
         }
         return out;
     };
+    for (Net& net : nets) net.ordered = primOrder(net);
     std::vector<int> path, path2;
     auto patternRoute = [&](Net& net) {
         tree_stamp++;
         tree.clear();
-        std::vector<int> pins = primOrder(net);
+        const std::vector<int>& pins = net.ordered;
         addCell(pins[0]);
         for (size_t k = 1; k < pins.size(); ++k) {
             int p = pins[k];
@@ -356,87 +397,130 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
     // ------------------------------------------------ negotiated rip-up and reroute (A* maze)
     auto t2 = std::chrono::steady_clock::now();
     const size_t NC = static_cast<size_t>(G.gx) * G.gy;
-    std::vector<double> dist(NC * 2, 0);
-    std::vector<int> parent(NC * 2, -1), seen(NC * 2, -1);
-    int search = 0;
-    auto mazeConnect = [&](Net& net, int target, int x0, int y0, int x1, int y1) {
+    struct MazeCtx {
+        std::vector<float> dist;
+        std::vector<int> parent, seen;
+        std::vector<int> in_tree, edge_mark;
+        std::vector<int> tree, path;
+        GrouteMinHeap pq;
+        int search = 0, tree_stamp = 0;
+        void init(size_t nc, size_t ne) {
+            dist.assign(nc * 2, 0.0f);
+            parent.assign(nc * 2, -1);
+            seen.assign(nc * 2, 0);
+            in_tree.assign(nc, 0);
+            edge_mark.assign(ne, 0);
+            pq.h.reserve(1024);
+            tree.reserve(256);
+            path.reserve(256);
+        }
+    };
+    const int n_threads = std::max(1, opt.threads);
+    std::vector<MazeCtx> ctxs;
+    auto ensureWorkers = [&](int count) {
+        while (static_cast<int>(ctxs.size()) < count) {
+            ctxs.emplace_back();
+            ctxs.back().init(NC, static_cast<size_t>(NE));
+        }
+    };
+    ensureWorkers(1);
+
+    const float via_cost_f = static_cast<float>(opt.via_cost);
+    constexpr float kAstarWeight = 1.2f;
+    auto mazeConnectCtx = [&](MazeCtx& ctx, Net& net, int target, int x0, int y0, int x1, int y1, bool update_use) {
         // states: cell * 2 + (0 arrived horizontally, 1 vertically); tree cells are sources
-        search++;
-        using Item = std::pair<double, int>;
-        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> pq;
+        int s_id = ++ctx.search;
+        ctx.pq.clear();
         int tx = target % G.gx, ty = target / G.gx;
-        auto h = [&](int c) { return static_cast<double>(std::abs(c % G.gx - tx) + std::abs(c / G.gx - ty)); };
-        for (int c : tree) {
+        auto h = [&](int c) -> float {
+            return kAstarWeight * static_cast<float>(std::abs(c % G.gx - tx) + std::abs(c / G.gx - ty));
+        };
+        for (int c : ctx.tree) {
             int cx = c % G.gx, cy = c / G.gx;
             if (cx < x0 || cx > x1 || cy < y0 || cy > y1) continue;   // seeds: tree cells inside the window
+            float hc = h(c);
             for (int d = 0; d < 2; ++d) {
                 int s = c * 2 + d;
-                seen[s] = search;
-                dist[s] = 0;
-                parent[s] = -1;
-                pq.push({h(c), s});
+                ctx.seen[s] = s_id;
+                ctx.dist[s] = 0.0f;
+                ctx.parent[s] = -1;
+                ctx.pq.push(hc, s);
             }
         }
         int found = -1;
-        while (!pq.empty()) {
-            auto [f, s] = pq.top();
-            pq.pop();
-            int c = s / 2, d = s % 2;
-            if (f - h(c) > dist[s] + 1e-9) continue;
+        while (!ctx.pq.empty()) {
+            auto [f, s] = ctx.pq.pop();
+            int c = s >> 1, d = s & 1;
+            if (f - h(c) > ctx.dist[s] * (1.0f + 1e-5f) + 1e-5f) continue;
             if (c == target) { found = s; break; }
             int cx = c % G.gx, cy = c / G.gx;
             const int nx[4] = {cx + 1, cx - 1, cx, cx};
             const int ny[4] = {cy, cy, cy + 1, cy - 1};
+            const float ds = ctx.dist[s];
+            const bool has_parent = ctx.parent[s] >= 0;
             for (int k = 0; k < 4; ++k) {
                 if (nx[k] < x0 || nx[k] > x1 || ny[k] < y0 || ny[k] > y1) continue;
                 int nc = G.id(nx[k], ny[k]);
                 int nd = k < 2 ? 0 : 1;
-                double cost = dist[s] + edgeCost(G.edge(c, nc)) + (parent[s] >= 0 && nd != d ? opt.via_cost : 0);
+                float cost = ds + static_cast<float>(edgeCost(G.edge(c, nc))) + (has_parent && nd != d ? via_cost_f : 0.0f);
                 int ns = nc * 2 + nd;
-                if (seen[ns] == search && dist[ns] <= cost) continue;
-                seen[ns] = search;
-                dist[ns] = cost;
-                parent[ns] = s;
-                pq.push({cost + h(nc), ns});
+                if (ctx.seen[ns] == s_id && ctx.dist[ns] <= cost) continue;
+                ctx.seen[ns] = s_id;
+                ctx.dist[ns] = cost;
+                ctx.parent[ns] = s;
+                ctx.pq.push(cost + h(nc), ns);
             }
         }
         if (found < 0) return false;
-        path.clear();
-        for (int s = found; s >= 0; s = parent[s]) path.push_back(s / 2);
-        std::reverse(path.begin(), path.end());
-        commitPath(net, path);
+        ctx.path.clear();
+        for (int s = found; s >= 0; s = ctx.parent[s]) ctx.path.push_back(s >> 1);
+        std::reverse(ctx.path.begin(), ctx.path.end());
+        for (size_t k = 0; k + 1 < ctx.path.size(); ++k) {
+            int e = G.edge(ctx.path[k], ctx.path[k + 1]);
+            if (ctx.edge_mark[e] == ctx.tree_stamp) continue;
+            ctx.edge_mark[e] = ctx.tree_stamp;
+            net.edges.push_back(e);
+            if (update_use) use[e]++;
+        }
+        for (int c : ctx.path) {
+            if (ctx.in_tree[c] != ctx.tree_stamp) { ctx.in_tree[c] = ctx.tree_stamp; ctx.tree.push_back(c); }
+        }
         return true;
     };
     auto ripUp = [&](Net& net) {
         for (int e : net.edges) use[e]--;
         net.edges.clear();
     };
-    auto mazeRoute = [&](Net& net, int margin) {
-        tree_stamp++;
-        tree.clear();
-        std::vector<int> pins = primOrder(net);
-        addCell(pins[0]);
+    auto mazeRouteCtx = [&](MazeCtx& ctx, Net& net, int margin, bool update_use) {
+        int ts = ++ctx.tree_stamp;
+        ctx.tree.clear();
+        const std::vector<int>& pins = net.ordered;
+        ctx.in_tree[pins[0]] = ts;
+        ctx.tree.push_back(pins[0]);
         int x0 = std::max(0, net.bx0 - margin), y0 = std::max(0, net.by0 - margin);
         int x1 = std::min(G.gx - 1, net.bx1 + margin), y1 = std::min(G.gy - 1, net.by1 + margin);
         for (size_t k = 1; k < pins.size(); ++k) {
             int p = pins[k];
-            if (in_tree[p] == tree_stamp) continue;
-            // First a local search: the box spanned by the pin and its nearest tree cell, plus a
-            // margin; then the net's whole window; then the whole grid
-            int near = tree[0], nd = 1 << 30;
-            for (int t : tree) {
-                int d = std::abs(t % G.gx - p % G.gx) + std::abs(t / G.gx - p / G.gx);
+            if (ctx.in_tree[p] == ts) continue;
+            int px = p % G.gx, py = p / G.gx;
+            int near = ctx.tree[0], nd = 1 << 30;
+            for (int t : ctx.tree) {
+                int d = std::abs(t % G.gx - px) + std::abs(t / G.gx - py);
                 if (d < nd) { nd = d; near = t; }
             }
-            int lx0 = std::max(x0, std::min(p % G.gx, near % G.gx) - margin), lx1 = std::min(x1, std::max(p % G.gx, near % G.gx) + margin);
-            int ly0 = std::max(y0, std::min(p / G.gx, near / G.gx) - margin), ly1 = std::min(y1, std::max(p / G.gx, near / G.gx) + margin);
-            if (mazeConnect(net, p, lx0, ly0, lx1, ly1)) continue;
-            if (!mazeConnect(net, p, x0, y0, x1, y1)) mazeConnect(net, p, 0, 0, G.gx - 1, G.gy - 1);
+            int lx0 = std::max(x0, std::min(px, near % G.gx) - margin), lx1 = std::min(x1, std::max(px, near % G.gx) + margin);
+            int ly0 = std::max(y0, std::min(py, near / G.gx) - margin), ly1 = std::min(y1, std::max(py, near / G.gx) + margin);
+            if (mazeConnectCtx(ctx, net, p, lx0, ly0, lx1, ly1, update_use)) continue;
+            if (!mazeConnectCtx(ctx, net, p, x0, y0, x1, y1, update_use))
+                mazeConnectCtx(ctx, net, p, 0, 0, G.gx - 1, G.gy - 1, update_use);
         }
     };
     long best = totalOverflow();
     int stall = 0;
     const bool trace = std::getenv("FASTPNR_TRACE") != nullptr;
+    const bool show_progress = opt.progress && !trace;
+    auto last_progress = t2;
+    bool printed_sub = false;
     if (trace) fprintf(stderr, "gr pattern overflow %ld\n", best);
     for (int it = 1; it <= opt.max_iterations && best > 0; ++it) {
         res.iterations = it;
@@ -447,22 +531,86 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
                 hist[e] += 1.0;
             }
         }
-        pres = 0.5 * std::pow(1.5, it);
+        pres = std::min(500.0, 0.5 * std::pow(1.5, it));
         std::vector<int> victims;
         for (int i : order) {
             for (int e : nets[i].edges) {
                 if (over[e]) { victims.push_back(i); break; }
             }
         }
-        int margin = 2 + it / 2;
-        for (int i : victims) {
-            ripUp(nets[i]);
-            mazeRoute(nets[i], margin);
+        int margin = std::min(12, 2 + it / 2);
+        if (n_threads <= 1 || victims.size() < 64) {
+            for (int i : victims) {
+                ripUp(nets[i]);
+                mazeRouteCtx(ctxs[0], nets[i], margin, true);
+            }
+        } else {
+            // Partition victims into disjoint padded-box waves so workers never touch the same edges.
+            struct Box { int x0, y0, x1, y1, id; };
+            std::vector<std::vector<Box>> waves;
+            std::vector<int> serial_only;
+            const long full_area = static_cast<long>(G.gx) * G.gy;
+            for (int i : victims) {
+                const Net& net = nets[i];
+                int x0 = std::max(0, net.bx0 - margin), y0 = std::max(0, net.by0 - margin);
+                int x1 = std::min(G.gx - 1, net.bx1 + margin), y1 = std::min(G.gy - 1, net.by1 + margin);
+                long area = static_cast<long>(x1 - x0 + 1) * (y1 - y0 + 1);
+                if (area * 3 > full_area) { serial_only.push_back(i); continue; }
+                Box b{x0, y0, x1, y1, i};
+                bool placed = false;
+                for (auto& w : waves) {
+                    bool clash = false;
+                    for (const Box& o : w) {
+                        if (!(b.x1 < o.x0 || o.x1 < b.x0 || b.y1 < o.y0 || o.y1 < b.y0)) { clash = true; break; }
+                    }
+                    if (!clash) { w.push_back(b); placed = true; break; }
+                }
+                if (!placed) waves.push_back({b});
+            }
+            for (const auto& w : waves) {
+                if (w.size() < 4) {
+                    for (const Box& b : w) {
+                        ripUp(nets[b.id]);
+                        mazeRouteCtx(ctxs[0], nets[b.id], margin, true);
+                    }
+                    continue;
+                }
+                for (const Box& b : w) ripUp(nets[b.id]);
+                int workers = std::min<int>(n_threads, static_cast<int>(w.size()));
+                ensureWorkers(workers);
+                std::atomic<size_t> next_idx{0};
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<size_t>(workers));
+                for (int t = 0; t < workers; ++t) {
+                    pool.emplace_back([&, t]() {
+                        for (;;) {
+                            size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= w.size()) break;
+                            mazeRouteCtx(ctxs[t], nets[w[idx].id], margin, false);
+                        }
+                    });
+                }
+                for (auto& th : pool) th.join();
+                for (const Box& b : w) {
+                    for (int e : nets[b.id].edges) use[e]++;
+                }
+            }
+            for (int i : serial_only) {
+                ripUp(nets[i]);
+                mazeRouteCtx(ctxs[0], nets[i], margin, true);
+            }
         }
         long o = totalOverflow();
         if (trace) fprintf(stderr, "gr iter %d victims %zu overflow %ld\n", it, victims.size(), o);
-        if (o < best) { best = o; stall = 0; }
-        else if (++stall >= 10) break;
+        else if (show_progress && (msSince(last_progress) >= 1000.0 || (printed_sub && o == 0))) {
+            fprintf(stderr, "[fastpnr]   groute iter %d/%d: %zu victims, overflow %ld (%.1f s)\n",
+                    it, opt.max_iterations, victims.size(), o, msSince(t2) / 1000.0);
+            fflush(stderr);
+            last_progress = std::chrono::steady_clock::now();
+            printed_sub = true;
+        }
+        if (o < best && (best <= 100 || (best - o) * 200 >= best)) { best = o; stall = 0; }
+        else { if (o < best) best = o; if (++stall >= 10) break; }
     }
     res.overflow_2d = totalOverflow();
     res.ms_negotiation = msSince(t2);

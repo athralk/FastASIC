@@ -84,7 +84,7 @@ void writeDef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, con
     int top_layer = -1;
     for (const FpSpecialWire& w : fp.special) if (w.via < 0) top_layer = std::max(top_layer, w.layer);
     for (const FpSpecialWire& w : fp.special) {
-        if (w.via < 0 && w.layer == top_layer && !power_pin[w.net]) power_pin[w.net] = &w;
+        if (w.via < 0 && w.layer == top_layer && (!fp.tt_tile || w.port) && !power_pin[w.net]) power_pin[w.net] = &w;
     }
     size_t npower = (power_pin[0] ? 1 : 0) + (power_pin[1] ? 1 : 0);
     out << "PINS " << fp.pins.size() + npower << " ;\n";
@@ -94,7 +94,7 @@ void writeDef(std::ostream& out, const Floorplan& fp, const CellNetlist& nl, con
         out << "  - " << fp.supplies[net] << " + NET " << fp.supplies[net] << " + SPECIAL + DIRECTION INOUT + USE " << (net == 0 ? "POWER" : "GROUND");
         if (fp.tt_tile) {
             for (const FpSpecialWire& stripe : fp.special) {
-                if (stripe.net != net || stripe.layer != top_layer || stripe.via >= 0) continue;
+                if (stripe.net != net || stripe.layer != top_layer || stripe.via >= 0 || !stripe.port) continue;
                 Dbu half = stripe.width / 2;
                 out << "\n    + PORT + LAYER " << lef.layers[top_layer].name << " ( " << -half << " 0 ) ( " << half << " " << stripe.y1 - stripe.y0
                     << " ) + FIXED ( " << stripe.x0 << " " << stripe.y0 << " ) N";

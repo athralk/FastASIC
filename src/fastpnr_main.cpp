@@ -50,7 +50,7 @@ int usage() {
               << "  -adjust A        fraction of tracks held back for detailed routing (default 0.3)\n"
               << "  -gcell N         gcell size in tracks (default 15)\n"
               << "  -layers L1 L2    signal routing layers (default Metal2 Metal4)\n"
-              << "  -q               no summary\n";
+              << "  -q               no progress or summary\n";
     return 2;
 }
 
@@ -294,6 +294,31 @@ int main(int argc, char* argv[]) {
         }
 
         auto t0 = std::chrono::steady_clock::now();
+        const bool show_progress = !quiet;
+        const bool will_write = !out_path.empty() || (!spef_path.empty() && place && route && droute);
+        const int total_stages = 2 + (place ? 1 : 0) + (place && route ? 1 : 0)
+                                 + (place && route && droute ? 1 : 0) + (will_write ? 1 : 0);
+        int stage_idx = 0;
+        auto stageStart = [&](const std::string& label) {
+            ++stage_idx;
+            if (show_progress) {
+                std::cerr << "[fastpnr] [" << stage_idx << "/" << total_stages << "] " << label << "...\n" << std::flush;
+            }
+        };
+        auto stageDone = [&](const std::string& summary) {
+            if (show_progress) {
+                std::cerr << "[fastpnr] [" << stage_idx << "/" << total_stages << "] " << summary << "\n" << std::flush;
+            }
+        };
+        auto fmtTime = [](double millis) {
+            std::ostringstream oss;
+            oss << std::fixed;
+            if (millis >= 1000.0) oss << std::setprecision(2) << (millis / 1000.0) << " s";
+            else oss << std::setprecision(1) << millis << " ms";
+            return oss.str();
+        };
+
+        stageStart("Loading LEF & netlist");
         std::string base = pdkBase();
         if (lefs.empty()) {
             lefs.push_back(base + "/libs.ref/sg13cmos5l_stdcell/lef/sg13cmos5l_tech.lef");
@@ -330,21 +355,48 @@ int main(int argc, char* argv[]) {
         CellNetlist netlist = readCellNetlist(netlist_path, lib);
         int ties = insertTieCells(netlist, lib, opt.tie_lo, opt.tie_hi);
         auto t2 = std::chrono::steady_clock::now();
+        {
+            std::ostringstream oss;
+            oss << "Loaded " << netlist.name << ": " << netlist.instances.size() << " cells, "
+                << netlist.netCount() << " nets (" << fmtTime(ms(t0, t2)) << ")";
+            stageDone(oss.str());
+        }
 
+        stageStart("Floorplan & PDN");
         Floorplan fp = buildFloorplan(netlist, lef, opt);
         fp.tie_cells = ties;
         std::vector<std::string> problems = checkFloorplan(fp, netlist, lef);
         auto t3 = std::chrono::steady_clock::now();
+        {
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(1)
+                << "Floorplan done: die " << lef.toMicrons(fp.die.width()) << " x " << lef.toMicrons(fp.die.height())
+                << " um, " << fp.rows.size() << " rows (" << fmtTime(ms(t2, t3)) << ")";
+            stageDone(oss.str());
+        }
         PlaceResult pr;
         if (place && problems.empty()) {
+            stageStart("Placement");
+            popt.progress = show_progress;
             pr = placeDesign(fp, netlist, lef, popt);
             for (const auto& p : checkPlacement(fp, netlist, lef)) problems.push_back(p);
             insertFillers(fp, lef, {"sg13cmos5l_fill_8", "sg13cmos5l_fill_4", "sg13cmos5l_fill_2", "sg13cmos5l_fill_1"});
         }
         auto t3b = std::chrono::steady_clock::now();
+        if (place && problems.empty()) {
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(0)
+                << "Placement done: HPWL " << pr.hpwl_global << " -> " << pr.hpwl_legal << " -> " << pr.hpwl_final
+                << " um, " << fp.fillers.size() << " fillers (" << fmtTime(ms(t3, t3b)) << ")";
+            stageDone(oss.str());
+        }
         GrouteResult gr;
         bool routed = route && place && problems.empty();
         if (routed) {
+            stageStart("Global routing");
+            gopt.threads = threads;
+            if (const char* v = std::getenv("FASTPNR_THREADS")) gopt.threads = std::max(1, std::atoi(v));
+            gopt.progress = show_progress;
             gr = globalRoute(fp, netlist, lef, gopt);
             if (!guide_path.empty()) {
                 std::ofstream g(guide_path);
@@ -353,6 +405,12 @@ int main(int argc, char* argv[]) {
             }
         }
         auto t3c = std::chrono::steady_clock::now();
+        if (routed) {
+            std::ostringstream oss;
+            oss << "Global route done: " << gr.routed_nets << " nets, " << gr.iterations
+                << " rounds, overflow " << gr.overflow_2d << " (" << fmtTime(ms(t3b, t3c)) << ")";
+            stageDone(oss.str());
+        }
         DrouteResult dr;
         bool detailed = routed && droute;
         if (detailed) {
@@ -360,6 +418,7 @@ int main(int argc, char* argv[]) {
             dopt.threads = threads;
             dopt.m1_stitch = m1_stitch;
             dopt.m2_cross = m2_cross;
+            dopt.progress = show_progress;
             if (const char* w = std::getenv("FASTPNR_ASTAR_WEIGHT")) dopt.astar_weight = std::atof(w);
             if (const char* v = std::getenv("FASTPNR_VIA_COST")) dopt.via_cost = std::atof(v);
             if (const char* v = std::getenv("FASTPNR_OTHER_LAYER")) dopt.other_layer = std::atof(v);
@@ -367,12 +426,20 @@ int main(int argc, char* argv[]) {
             if (const char* v = std::getenv("FASTPNR_TOP_VIA")) dopt.top_via_factor = std::atof(v);
             if (const char* v = std::getenv("FASTPNR_WRONG_WAY")) dopt.wrong_way = std::atof(v);
             if (const char* v = std::getenv("FASTPNR_THREADS")) dopt.threads = std::max(1, std::atoi(v));
+            stageStart("Detailed routing (-j " + std::to_string(dopt.threads) + ")");
             dr = detailedRoute(fp, netlist, lef, gr, dopt);
             if (dr.conflicts) problems.push_back(std::to_string(dr.conflicts) + " detailed-routing conflicts left (" + std::to_string(dr.shorts) + " shorts, the rest spacing)");
             if (dr.unrouted) problems.push_back(std::to_string(dr.unrouted) + " nets not fully connected");
         }
         auto t3d = std::chrono::steady_clock::now();
+        if (detailed) {
+            std::ostringstream oss;
+            oss << "Detailed route done: " << dr.nets.size() << " nets, " << dr.vias << " vias, "
+                << dr.iterations << " rounds, " << dr.conflicts << " conflicts (" << fmtTime(ms(t3c, t3d)) << ")";
+            stageDone(oss.str());
+        }
 
+        if (will_write) stageStart("Writing outputs");
         if (!out_path.empty()) {
             std::ofstream out(out_path);
             if (!out) throw std::runtime_error("cannot write " + out_path);
@@ -384,6 +451,11 @@ int main(int argc, char* argv[]) {
             writeSpef(sout, fp, netlist, lef, dr);
         }
         auto t4 = std::chrono::steady_clock::now();
+        if (will_write) {
+            std::ostringstream oss;
+            oss << "Wrote outputs (" << fmtTime(ms(t3d, t4)) << ")";
+            stageDone(oss.str());
+        }
 
         if (!quiet) {
             auto um = [&](Dbu d) { return lef.toMicrons(d); };
@@ -441,7 +513,8 @@ int main(int argc, char* argv[]) {
             std::cout << std::setprecision(1) << "Time        " << ms(t0, t4) << " ms (LEF " << ms(t0, t1) << ", netlist " << ms(t1, t2) << ", floorplan "
                       << ms(t2, t3) << ", placement " << ms(t3, t3b) << " [global " << pr.ms_global << ", legal " << pr.ms_legal << ", detailed "
                       << pr.ms_detailed << "], routing " << ms(t3b, t3c) << " [capacity " << gr.ms_capacity << ", pattern " << gr.ms_pattern
-                      << ", negotiation " << gr.ms_negotiation << ", layers " << gr.ms_layers << "], DEF " << ms(t3c, t4) << ")\n";
+                      << ", negotiation " << gr.ms_negotiation << ", layers " << gr.ms_layers << "], detailed routing " << ms(t3c, t3d)
+                      << ", output " << ms(t3d, t4) << ")\n";
         }
         for (const auto& p : problems) std::cerr << "Check failed: " << p << "\n";
         return problems.empty() ? 0 : 1;

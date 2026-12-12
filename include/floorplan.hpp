@@ -6,12 +6,22 @@
 #include <string>
 #include <vector>
 
+enum class Orient { N, S, FN, FS };
+const char* orientName(Orient o);
+
+struct MacroPlacement {
+    std::string instance;         // instance name in the netlist
+    double x = 0, y = 0;          // um
+    Orient orient = Orient::N;
+};
+
 struct FloorplanOptions {
     double utilization = 0.5;     // standard-cell area / core area
     double aspect = 1.0;          // core height / width
     double core_margin = 10.0;    // um between the die edge and the core (I/O pins and routing go here)
     double die_width = 0, die_height = 0;   // um; both set: a fixed die, overriding utilization
     double macro_halo = 10.0;     // um kept free of standard cells around each macro
+    std::vector<MacroPlacement> macro_placements;   // optional fixed locations for specific macros
     std::string site = "CoreSite";
     std::string tracks_file;      // LibreLane tracks.info ("layer X|Y offset pitch"); empty: from the LEF
     std::string pin_hlayer = "Metal3", pin_vlayer = "Metal2";   // pins on left/right, top/bottom edges
@@ -24,11 +34,9 @@ struct FloorplanOptions {
     // leave more of the tracks under each strap free for signal wiring (two cuts per layer still fit)
     double rail_via_width = 0.96;
     double top_width = 3.2, top_pitch = 75.0;       // um, horizontal TopMetal1 straps
+    double m3_strap_width = 1.2, m3_strap_pitch = 75.0;  // um, horizontal Metal3 straps in Metal4-only TT macro tiles
     std::string tie_lo = "sg13cmos5l_tielo", tie_hi = "sg13cmos5l_tiehi";
 };
-
-enum class Orient { N, S, FN, FS };
-const char* orientName(Orient o);
 
 struct FpRow {
     std::string name;
@@ -68,6 +76,7 @@ struct FpSpecialWire {
     Dbu x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     int via = -1;         // index into Floorplan::vias: a via placed at (x0, y0)
     bool followpin = false;
+    bool port = false;    // TT tile: expose this full-height supply stripe as a top-level PORT
 };
 
 // A filler cell (no netlist instance): fills a gap in a row so N-wells and implants stay continuous

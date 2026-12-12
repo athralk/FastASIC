@@ -18,6 +18,8 @@ struct GrouteOptions {
     double adjustment = 0.3;      // fraction of every edge's tracks held back for detailed routing
     int max_iterations = 60;      // negotiation rounds
     double via_cost = 2.0;        // cost of a bend, in gcell edges
+    int threads = 1;              // worker threads for spatial-wave parallel negotiation
+    bool progress = false;
 };
 
 struct GrouteLayerReport {

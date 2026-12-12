@@ -30,6 +30,7 @@ struct DrouteOptions {
     int threads = 1;                // worker threads for spatial-wave parallel routing (portable std::thread)
     bool m1_stitch = true;          // R1: Metal1 row-local stitching pre-pass (Lean table kM1Stitch*)
     bool m2_cross = true;           // R2: M2 cross-pad coloring (Lean tables kM2SameTrackOk/kM2AdjTrackOk)
+    bool progress = false;          // live stage/iteration progress to stderr
 };
 
 struct DrouteSegment {

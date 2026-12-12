@@ -109,6 +109,7 @@ struct Pin {
     double cx = 0, cy = 0;       // centre, for ordering
     int comp = -1;               // index into fp.components (-1: top-level port)
     int cell_pin = -1;           // index into the instance's cell pins
+    bool unreachable = false;    // proven statically disconnected on usable() obstacle graph
 };
 
 struct RNet {
@@ -182,7 +183,10 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     std::vector<int> routing = lef.routingLayers();
     if (routing.empty()) throw std::runtime_error("no routing layers");
     G.lef.push_back(routing[0]);   // Metal1: pin access
-    for (const auto& l : gr.layers) G.lef.push_back(lef.layerIndex(l.name));
+    for (const auto& l : gr.layers) {
+        int li = lef.layerIndex(l.name);
+        if (li != routing[0]) G.lef.push_back(li);
+    }
     G.nl = static_cast<int>(G.lef.size());
     for (int l : G.lef) G.hor.push_back(lef.layers[l].horizontal);
     int vref = -1, href = -1;
@@ -890,7 +894,6 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                     if (x1 > fp.die.x1) { x0 -= x1 - fp.die.x1; x1 = fp.die.x1; }
                     if (x0 < fp.die.x0 || x1 - x0 < need) continue;
                 }
-                Rect stitch{x0, y - hw, x1, y + hw};
                 // DEF extends each wire end by half the width: clear the drawn rectangle
                 Rect drawn{x0 - hw, y - hw, x1 + hw, y + hw};
                 // clearance to every other M1 shape near the band, and to committed stitches
@@ -944,7 +947,14 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         for (const Pin& p : r.pins) for (Node t : p.terms) {
             r.gx0 = std::min(r.gx0, G.I(t)); r.gx1 = std::max(r.gx1, G.I(t));
             r.gy0 = std::min(r.gy0, G.J(t)); r.gy1 = std::max(r.gy1, G.J(t));
-            if (escape_of.count(t)) r.has_escape = true;
+            auto eit = escape_of.find(t);
+            if (eit != escape_of.end()) {
+                r.has_escape = true;
+                for (Node ex : eit->second.extra) {
+                    r.gx0 = std::min(r.gx0, G.I(ex)); r.gx1 = std::max(r.gx1, G.I(ex));
+                    r.gy0 = std::min(r.gy0, G.J(ex)); r.gy1 = std::max(r.gy1, G.J(ex));
+                }
+            }
         }
         // Precompute Prim pin ordering once per net (pin positions never change across negotiation rounds)
         r.pin_order.reserve(r.pins.size());
@@ -1001,6 +1011,17 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
 
     // ------------------------------------------------ routing
     auto t1 = std::chrono::steady_clock::now();
+    const bool trace = std::getenv("FASTPNR_TRACE") != nullptr;
+    const bool show_progress = opt.progress && !trace;
+    auto last_progress = t1;
+    bool printed_sub = false;
+    if (show_progress && res.ms_setup >= 500.0) {
+        fprintf(stderr, "[fastpnr]   droute setup done: %zu nets, %d x %d x %d grid (%.1f s)\n",
+                nets.size(), G.nx, G.ny, G.nl, res.ms_setup / 1000.0);
+        fflush(stderr);
+        last_progress = std::chrono::steady_clock::now();
+        printed_sub = true;
+    }
     std::vector<int> occ(N, 0), who(N, -1), pocc(N, 0), pwho(N, -1);
     std::vector<float> hist(N, 0);
     // R2: M2 nodes certified as cross-pad vias (kNodeCrossVia). Sticky across iterations;
@@ -1147,7 +1168,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     };
     // A* from the tree (seen as sources) to any terminal of pin `p`
     auto connect = [&](SearchCtx& ctx, RNet& net, int id, const std::vector<Node>& tree, const Pin& p,
-                       int i0, int j0, int i1, int j1, bool all_guides) {
+                       int i0, int j0, int i1, int j1, bool all_guides, bool strict_guide = false) {
         const uint16_t cur_search = ctx.nextSearch();
         int tx0 = 1 << 30, ty0 = 1 << 30, tx1 = -1, ty1 = -1;
         for (Node t : p.terms) {
@@ -1155,18 +1176,31 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
             tx0 = std::min(tx0, G.I(t)); tx1 = std::max(tx1, G.I(t));
             ty0 = std::min(ty0, G.J(t)); ty1 = std::max(ty1, G.J(t));
         }
+        const double h_weight = all_guides ? std::max(opt.astar_weight, 1.5) : opt.astar_weight;
         auto hAt = [&](int i, int j) {
             double dx = i < tx0 ? G.xs[tx0] - G.xs[i] : i > tx1 ? G.xs[i] - G.xs[tx1] : 0;
             double dy = j < ty0 ? G.ys[ty0] - G.ys[j] : j > ty1 ? G.ys[j] - G.ys[ty1] : 0;
-            return opt.astar_weight * (dx + dy);
+            return h_weight * (dx + dy);
         };
         auto h = [&](Node n) { return hAt(G.I(n), G.J(n)); };
         ctx.pq.clear();
+        int seeded = 0;
         for (Node s : tree) {
+            int si = G.I(s), sj = G.J(s);
+            if (si < i0 || si > i1 || sj < j0 || sj > j1) continue;
             ctx.seen[s] = cur_search;
             ctx.dist[s] = 0.0f;
             ctx.parent[s] = kNone;
-            ctx.pq.push({static_cast<float>(h(s)), 0.0f, s});
+            ctx.pq.push({static_cast<float>(hAt(si, sj)), 0.0f, s});
+            ++seeded;
+        }
+        if (seeded == 0) {
+            for (Node s : tree) {
+                ctx.seen[s] = cur_search;
+                ctx.dist[s] = 0.0f;
+                ctx.parent[s] = kNone;
+                ctx.pq.push({static_cast<float>(h(s)), 0.0f, s});
+            }
         }
         Node found = kNone;
         const Node layer_size = plane32;
@@ -1210,6 +1244,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 Node m = e.m;
                 if (!usable(m, id)) continue;
                 if (e.l == 0 && ctx.target[m] != cur_search) continue;   // Metal1 only at this pin's access points
+                if (strict_guide && e.l > 0 && ctx.in_guide[gcell2d[static_cast<size_t>(e.j) * G.nx + e.i]] != ctx.guide_stamp) continue;
                 float c = static_cast<float>(ctx.dist[n] + nodeCostAt(ctx, m, e.i, e.j, e.l, id, e.base, all_guides));
                 if (ctx.seen[m] == cur_search && ctx.dist[m] <= c) continue;
                 ctx.seen[m] = cur_search;
@@ -1240,6 +1275,51 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         net.used.clear();
         net.edges.clear();
     };
+    // Tiny bounded BFS on the static obstacle graph `usable(m, id)` to detect pins trapped
+    // in a small disconnected pocket in microseconds instead of flooding the entire 3D grid.
+    auto canEscape = [&](SearchCtx& ctx, const std::vector<Node>& starts, int id, const std::vector<Node>& goals) {
+        const uint16_t cur = ctx.nextSearch();
+        for (Node g : goals) ctx.target[g] = cur;
+        ctx.path.clear();
+        for (Node s : starts) {
+            if (ctx.seen[s] == cur) continue;
+            ctx.seen[s] = cur;
+            ctx.path.push_back(s);
+        }
+        constexpr size_t kEscapeBudget = 512;
+        const Node layer_size = plane32;
+        for (size_t head = 0; head < ctx.path.size(); ++head) {
+            Node n = ctx.path[head];
+            if (ctx.target[n] == cur) return true;
+            if (ctx.path.size() >= kEscapeBudget) return true;
+            const uint32_t l = n / plane32;
+            const uint32_t r2 = n - l * plane32;
+            const uint32_t ju = r2 / nx32;
+            const int i = static_cast<int>(r2 - ju * nx32);
+            const int j = static_cast<int>(ju);
+            const int li = static_cast<int>(l);
+            Node nb[6];
+            int k = 0;
+            if (li > 0) {
+                if (i > 0) nb[k++] = n - 1;
+                if (i + 1 < G.nx) nb[k++] = n + 1;
+                if (j > 0) nb[k++] = n - nx32;
+                if (j + 1 < G.ny) nb[k++] = n + nx32;
+                if (li > 1 || usable(n - layer_size, id)) nb[k++] = n - layer_size;
+            }
+            if (li + 1 < G.nl) nb[k++] = n + layer_size;
+            for (int q = 0; q < k; ++q) {
+                Node m = nb[q];
+                if (ctx.seen[m] == cur) continue;
+                if (!usable(m, id)) continue;
+                if (m < plane32 && ctx.target[m] != cur) continue;
+                if (ctx.target[m] == cur) return true;
+                ctx.seen[m] = cur;
+                ctx.path.push_back(m);
+            }
+        }
+        return false;
+    };
     auto routeNet = [&](SearchCtx& ctx, int id, int margin, bool allow_fallback) -> bool {
         RNet& net = nets[id];
         ctx.nextMark();
@@ -1268,38 +1348,96 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         const int loc_mi = std::max(mi, static_cast<int>(2 * gr.gcell / sx));
         const int loc_mj = std::max(mj, static_cast<int>(2 * gr.gcell / sy));
         for (size_t k = 1; k < net.pin_order.size(); ++k) {
-            const Pin& p = net.pins[net.pin_order[k]];
+            Pin& p = net.pins[net.pin_order[k]];
+            if (p.unreachable) { net.ok = false; continue; }
             bool ok = false;
+            int pi = !p.terms.empty() ? G.I(p.terms[0]) : net.gx0;
+            int pj = !p.terms.empty() ? G.J(p.terms[0]) : net.gy0;
+            int best_ti = pi, best_tj = pj;
+            bool have_local = false;
             // Fast local pin-to-nearest-tree window first for multi-pin nets (avoids scanning huge net bboxes)
-            if (net.pin_order.size() > 2 && !p.terms.empty() && !ctx.tree.empty()) {
-                int pi = G.I(p.terms[0]), pj = G.J(p.terms[0]);
-                int best_ti = G.I(ctx.tree[0]), best_tj = G.J(ctx.tree[0]);
+            if (!p.terms.empty() && !ctx.tree.empty()) {
+                best_ti = G.I(ctx.tree[0]); best_tj = G.J(ctx.tree[0]);
                 int best_d = std::abs(pi - best_ti) + std::abs(pj - best_tj);
                 for (Node tn : ctx.tree) {
                     int ti = G.I(tn), tj = G.J(tn);
                     int d = std::abs(pi - ti) + std::abs(pj - tj);
                     if (d < best_d) { best_d = d; best_ti = ti; best_tj = tj; }
                 }
-                int li0 = std::max(i0, std::min(pi, best_ti) - loc_mi);
-                int li1 = std::min(i1, std::max(pi, best_ti) + loc_mi);
-                int lj0 = std::max(j0, std::min(pj, best_tj) - loc_mj);
-                int lj1 = std::min(j1, std::max(pj, best_tj) + loc_mj);
-                if ((li1 - li0 + 1) * (lj1 - lj0 + 1) < (i1 - i0 + 1) * (j1 - j0 + 1)) {
-                    ok = connect(ctx, net, id, ctx.tree, p, li0, lj0, li1, lj1, all_guides);
-                    ctx.stat_searches++;
+                have_local = true;
+                if (net.pin_order.size() > 2) {
+                    int li0 = std::max(i0, std::min(pi, best_ti) - loc_mi);
+                    int li1 = std::min(i1, std::max(pi, best_ti) + loc_mi);
+                    int lj0 = std::max(j0, std::min(pj, best_tj) - loc_mj);
+                    int lj1 = std::min(j1, std::max(pj, best_tj) + loc_mj);
+                    if ((li1 - li0 + 1) * (lj1 - lj0 + 1) < (i1 - i0 + 1) * (j1 - j0 + 1)) {
+                        if (!all_guides) {
+                            ok = connect(ctx, net, id, ctx.tree, p, li0, lj0, li1, lj1, false, true);
+                            ctx.stat_searches++;
+                        }
+                        if (!ok) {
+                            ok = connect(ctx, net, id, ctx.tree, p, li0, lj0, li1, lj1, all_guides, false);
+                            ctx.stat_searches++;
+                        }
+                    }
                 }
             }
+            // For medium/long nets with global-route guides, search strictly inside the ±1-gcell
+            // guide corridor first (cuts huge bounding-box A* search space by 100x+!).
+            if (!ok && !all_guides && static_cast<long>(i1 - i0 + 1) * (j1 - j0 + 1) > 16384) {
+                ok = connect(ctx, net, id, ctx.tree, p, i0, j0, i1, j1, false, true);
+                ctx.stat_searches++;
+            }
             if (!ok) {
-                ok = connect(ctx, net, id, ctx.tree, p, i0, j0, i1, j1, all_guides);
+                ok = connect(ctx, net, id, ctx.tree, p, i0, j0, i1, j1, all_guides, false);
                 ctx.stat_searches++;
             }
             if (!ok) {
                 if (!allow_fallback) {
+                    // Quick static check: if pin is trapped in a small blocked pocket, mark unreachable
+                    // right now so it won't even be deferred to serial fallback!
+                    if (!canEscape(ctx, p.terms, id, ctx.tree)) {
+                        p.unreachable = true;
+                        net.ok = false;
+                        continue;
+                    }
                     ripUp(net);
                     return false;
                 }
+                if (!canEscape(ctx, p.terms, id, ctx.tree)) {
+                    p.unreachable = true;
+                    net.ok = false;
+                    continue;
+                }
+                if (ctx.tree.size() <= 64 && !canEscape(ctx, ctx.tree, id, p.terms)) {
+                    net.ok = false;
+                    continue;
+                }
                 ctx.stat_fallbacks++;
-                ok = connect(ctx, net, id, ctx.tree, p, 0, 0, G.nx - 1, G.ny - 1, all_guides);
+                int bx0 = have_local ? std::min(pi, best_ti) : net.gx0;
+                int bx1 = have_local ? std::max(pi, best_ti) : net.gx1;
+                int by0 = have_local ? std::min(pj, best_tj) : net.gy0;
+                int by1 = have_local ? std::max(pj, best_tj) : net.gy1;
+                int prev_i0 = i0, prev_j0 = j0, prev_i1 = i1, prev_j1 = j1;
+                bool tried_full = (i0 == 0 && i1 == G.nx - 1 && j0 == 0 && j1 == G.ny - 1);
+                // Incremental GCell-box expansion around pin-to-tree before ever falling back to full-die search
+                for (int extra : {3, 8, 20, 50}) {
+                    int emi = std::max(1, static_cast<int>((margin + extra) * gr.gcell / sx));
+                    int emj = std::max(1, static_cast<int>((margin + extra) * gr.gcell / sy));
+                    int ei0 = std::max(0, bx0 - emi), ei1 = std::min(G.nx - 1, bx1 + emi);
+                    int ej0 = std::max(0, by0 - emj), ej1 = std::min(G.ny - 1, by1 + emj);
+                    if (ei0 >= prev_i0 && ei1 <= prev_i1 && ej0 >= prev_j0 && ej1 <= prev_j1) continue;
+                    prev_i0 = std::min(prev_i0, ei0); prev_i1 = std::max(prev_i1, ei1);
+                    prev_j0 = std::min(prev_j0, ej0); prev_j1 = std::max(prev_j1, ej1);
+                    if (ei0 == 0 && ei1 == G.nx - 1 && ej0 == 0 && ej1 == G.ny - 1) tried_full = true;
+                    ok = connect(ctx, net, id, ctx.tree, p, ei0, ej0, ei1, ej1, true);
+                    ctx.stat_searches++;
+                    if (ok || tried_full) break;
+                }
+                if (!ok && !tried_full) {
+                    ok = connect(ctx, net, id, ctx.tree, p, 0, 0, G.nx - 1, G.ny - 1, true);
+                    ctx.stat_searches++;
+                }
             }
             if (!ok) { net.ok = false; continue; }
             ctx.tree = net.used;
@@ -1313,74 +1451,111 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     // whose cost steers the nets routed before them: that is the negotiation. Ripping every net up first
     // lets the first nets take the freed tracks and the later ones collide (the delay ALU then no longer
     // converges).
-    auto routeBatch = [&](const std::vector<int>& batch, int margin, bool ripup) {
+    auto routeBatch = [&](const std::vector<int>& batch, int margin, bool ripup, const char* phase_label = nullptr) {
+        size_t routed_done = 0;
+        const size_t total = batch.size();
+        auto maybeTick = [&]() {
+            if (!show_progress || !phase_label || total < 500) return;
+            if (msSince(last_progress) >= 1500.0) {
+                fprintf(stderr, "[fastpnr]   droute %s: %zu/%zu nets (%.1f s)\n",
+                        phase_label, routed_done, total, msSince(t1) / 1000.0);
+                fflush(stderr);
+                last_progress = std::chrono::steady_clock::now();
+                printed_sub = true;
+            }
+        };
         auto serial = [&](int id) {
             if (ripup) ripUp(nets[id]);
             routeNet(ctxs[0], id, margin, true);
+            ++routed_done;
+            if ((routed_done & 63) == 0) maybeTick();
         };
         if (n_threads <= 1 || batch.size() < 4) {
             for (int id : batch) serial(id);
             return;
         }
-        int mi = std::max(1, static_cast<int>(margin * gr.gcell / sx));
-        int mj = std::max(1, static_cast<int>(margin * gr.gcell / sy));
-        struct Box { int x0, y0, x1, y1, id; };
-        std::vector<std::vector<Box>> waves;
-        std::vector<int> serial_only;
-        const long full_area = static_cast<long>(G.nx) * G.ny;
-        for (int id : batch) {
-            const RNet& net = nets[id];
-            int x0 = std::max(0, net.gx0 - mi) - 2, x1 = std::min(G.nx - 1, net.gx1 + mi) + 2;
-            int y0 = std::max(0, net.gy0 - mj) - 2, y1 = std::min(G.ny - 1, net.gy1 + mj) + 2;
-            long area = static_cast<long>(x1 - x0 + 1) * (y1 - y0 + 1);
-            if (net.has_escape || area * 3 > full_area) {
-                serial_only.push_back(id);
-                continue;
-            }
-            Box b{x0, y0, x1, y1, id};
-            bool placed = false;
-            for (auto& w : waves) {
-                bool clash = false;
-                for (const Box& o : w) {
-                    if (!(b.x1 < o.x0 || o.x1 < b.x0 || b.y1 < o.y0 || o.y1 < b.y0)) { clash = true; break; }
+        auto runParallelPass = [&](const std::vector<int>& items, int pass_margin, bool pass_ripup, std::vector<int>& deferred_out) {
+            int mi = std::max(1, static_cast<int>(pass_margin * gr.gcell / sx));
+            int mj = std::max(1, static_cast<int>(pass_margin * gr.gcell / sy));
+            struct Box { int x0, y0, x1, y1, id; };
+            std::vector<std::vector<Box>> waves;
+            std::vector<int> serial_only;
+            const long full_area = static_cast<long>(G.nx) * G.ny;
+            for (int id : items) {
+                const RNet& net = nets[id];
+                int x0 = std::max(0, net.gx0 - mi) - 2, x1 = std::min(G.nx - 1, net.gx1 + mi) + 2;
+                int y0 = std::max(0, net.gy0 - mj) - 2, y1 = std::min(G.ny - 1, net.gy1 + mj) + 2;
+                long area = static_cast<long>(x1 - x0 + 1) * (y1 - y0 + 1);
+                if (area * 3 > full_area) {
+                    serial_only.push_back(id);
+                    continue;
                 }
-                if (!clash) { w.push_back(b); placed = true; break; }
-            }
-            if (!placed) waves.push_back({b});
-        }
-        for (const auto& w : waves) {
-            if (w.size() < 4) {
-                for (const Box& b : w) serial(b.id);
-                continue;
-            }
-            // the wave's nets have disjoint boxes, so removing their old routes together is harmless;
-            // done here, on this thread, before any worker starts
-            if (ripup) for (const Box& b : w) ripUp(nets[b.id]);
-            int workers = std::min<int>(n_threads, static_cast<int>(w.size()));
-            ensureWorkers(workers);
-            std::atomic<size_t> next_idx{0};
-            // Retry in wave order, independently of which worker finished first.
-            std::vector<char> deferred(w.size(), 0);
-            std::vector<std::thread> pool;
-            pool.reserve(static_cast<size_t>(workers));
-            for (int t = 0; t < workers; ++t) {
-                pool.emplace_back([&, t]() {
-                    for (;;) {
-                        size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= w.size()) break;
-                        int id = w[idx].id;
-                        if (!routeNet(ctxs[t], id, margin, false)) {
-                            deferred[idx] = 1;
-                        }
+                Box b{x0, y0, x1, y1, id};
+                bool placed = false;
+                for (auto& w : waves) {
+                    bool clash = false;
+                    for (const Box& o : w) {
+                        if (!(b.x1 < o.x0 || o.x1 < b.x0 || b.y1 < o.y0 || o.y1 < b.y0)) { clash = true; break; }
                     }
-                });
+                    if (!clash) { w.push_back(b); placed = true; break; }
+                }
+                if (!placed) waves.push_back({b});
             }
-            for (auto& th : pool) th.join();
-            for (size_t idx = 0; idx < w.size(); ++idx) {
-                if (deferred[idx]) routeNet(ctxs[0], w[idx].id, margin, true);
+            for (const auto& w : waves) {
+                if (w.size() < 2) {
+                    for (const Box& b : w) {
+                        if (pass_ripup) ripUp(nets[b.id]);
+                        if (!routeNet(ctxs[0], b.id, pass_margin, false)) deferred_out.push_back(b.id);
+                        else { ++routed_done; if ((routed_done & 63) == 0) maybeTick(); }
+                    }
+                    continue;
+                }
+                if (pass_ripup) for (const Box& b : w) ripUp(nets[b.id]);
+                int workers = std::min<int>(n_threads, static_cast<int>(w.size()));
+                ensureWorkers(workers);
+                std::atomic<size_t> next_idx{0};
+                std::vector<char> deferred(w.size(), 0);
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<size_t>(workers));
+                for (int t = 0; t < workers; ++t) {
+                    pool.emplace_back([&, t]() {
+                        for (;;) {
+                            size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= w.size()) break;
+                            int id = w[idx].id;
+                            if (!routeNet(ctxs[t], id, pass_margin, false)) {
+                                deferred[idx] = 1;
+                            }
+                        }
+                    });
+                }
+                for (auto& th : pool) th.join();
+                for (size_t idx = 0; idx < w.size(); ++idx) {
+                    if (deferred[idx]) deferred_out.push_back(w[idx].id);
+                    else ++routed_done;
+                }
+                maybeTick();
             }
+            for (int id : serial_only) {
+                if (pass_ripup) ripUp(nets[id]);
+                routeNet(ctxs[0], id, pass_margin, true);
+                ++routed_done;
+                if ((routed_done & 63) == 0) maybeTick();
+            }
+        };
+        std::vector<int> deferred1;
+        runParallelPass(batch, margin, ripup, deferred1);
+        // Retry deferred nets in parallel with an expanded window (+4 gcells) before serial fallback
+        if (deferred1.size() >= 8) {
+            std::vector<int> deferred2;
+            runParallelPass(deferred1, margin + 4, false, deferred2);
+            deferred1 = std::move(deferred2);
         }
-        for (int id : serial_only) serial(id);
+        for (int id : deferred1) {
+            routeNet(ctxs[0], id, margin, true);
+            ++routed_done;
+            if ((routed_done & 63) == 0) maybeTick();
+        }
     };
 
     std::vector<int> order(nets.size());
@@ -1389,7 +1564,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         long ha = (nets[a].gx1 - nets[a].gx0) + (nets[a].gy1 - nets[a].gy0), hb = (nets[b].gx1 - nets[b].gx0) + (nets[b].gy1 - nets[b].gy0);
         return ha != hb ? ha < hb : a < b;
     });
-    routeBatch(order, 1, false);
+    routeBatch(order, 1, false, "initial");
 
     // Conflicts: a node used by two nets, or two nets on adjacent nodes of one track
     std::vector<char> pad(N, 0);
@@ -1424,36 +1599,77 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         Dbu hb = kb == LR::kNodeCrossVia ? x_half_along : kb == LR::kNodeAlongVia ? pad_half[m2l] : wire_half[m2l];
         int ja = G.J(a), jb = G.J(b);
         Dbu step = G.ys[std::max(ja, jb)] - G.ys[std::min(ja, jb)];
-        return step - ha - hb >= exact_space[m2l];
+        if (step - ha - hb < exact_space[m2l]) return false;
+        // If both M2 nodes drop Via1 to M1 on different nets, check M1 pad clearance too
+        // (Via1_YX has +-145 nm M1 pad in Y: 420 - 145 - 105 = 170 < 180 nm M1.b!)
+        if (m2l == 1) {
+            Node da = a - plane32, db = b - plane32;
+            if (who[da] >= 0 && who[db] >= 0 && who[da] != who[db]) {
+                auto aka = access_kind.find(da), akb = access_kind.find(db);
+                bool va = aka != access_kind.end() && aka->second == 1;
+                bool vb = akb != access_kind.end() && akb->second == 1;
+                Dbu ma = va ? via1v.bottom.height() / 2 : via[0].bottom.height() / 2;
+                Dbu mb = vb ? via1v.bottom.height() / 2 : via[0].bottom.height() / 2;
+                if (step - ma - mb < exact_space[0]) return false;
+            }
+        }
+        return true;
     };
     // adjacent tracks at the same y: two cross pads may not sit side by side
     auto m2adjOk = [&](Node a, Node b) { return LR::kM2AdjTrackOk[m2kind(a)][m2kind(b)]; };
-    // an M2 via pad whose layer transition has a cross variant (and is not a vertical-pad Via1)
+    // an M2 via pad whose layer transition has a cross variant (strictly on-grid, never offgrid or Via1_YY)
     auto m2flippable = [&](Node n, int id) {
         if (!use_r2 || !pad[n] || G.Lr(n) != m2l) return false;
+        if (offgrid.count(n)) return false;   // off-grid vias shift off track X; on-grid Lean table does not apply
         bool down = who[n - plane32] == id, up = who[n + plane32] == id;
         if (!down && !up) return false;   // plain wire, no via to flip
         if (down) {
             if (!have_via1x) return false;
             Node d = n - plane32;
             auto ak = access_kind.find(d);
-            if (ak != access_kind.end() && ak->second == 1) return false;   // Via1_YY, no cross variant
-            auto og = offgrid.find(n);
-            if (og != offgrid.end() && og->second.kind == 1) return false;
+            if (ak != access_kind.end() && ak->second == 1) return false;   // Via1_YY: keep non-cross
         }
         if (up && !have_via2x) return false;
+        // Cross pad widens M2 across X by +40 nm: never flip next to an obstacle/offgrid pad on track i+-1
+        int i = G.I(n), j = G.J(n);
+        for (int di : {-1, 1}) {
+            int ni = i + di;
+            if (ni < 0 || ni >= G.nx) continue;
+            Node m = G.id(ni, j, m2l);
+            if ((blocked[m] && pin_owner[m] != id) || offgrid.count(m)) return false;
+            // Also guard diagonals against another net's cross pad (notch bridges can widen j..j+-1)
+            for (int dj : {-1, 1}) {
+                int nj = j + dj;
+                if (nj < 0 || nj >= G.ny) continue;
+                Node dm = G.id(ni, nj, m2l);
+                if (xkind[dm] && who[dm] >= 0 && who[dm] != id) return false;
+            }
+        }
         return true;
     };
-    // every M2 neighbour of n (same track both sides, adjacent tracks same y) must stay legal
+    // every M2 neighbour of n (same track both sides, adjacent tracks same y, diagonals) must stay legal
     auto m2verify = [&](Node n) {
         int i = G.I(n), j = G.J(n);
         Node nb[2];
         int k = alongNeighbours(n, nb);
         for (int q = 0; q < k; ++q) {
-            if (who[nb[q]] >= 0 && !m2pairOk(n, nb[q])) return false;
+            if (who[nb[q]] >= 0 && who[nb[q]] != who[n] && !m2pairOk(n, nb[q])) return false;
         }
-        if (i > 0) { Node m = G.id(i - 1, j, m2l); if (who[m] >= 0 && !m2adjOk(n, m)) return false; }
-        if (i + 1 < G.nx) { Node m = G.id(i + 1, j, m2l); if (who[m] >= 0 && !m2adjOk(n, m)) return false; }
+        for (int di : {-1, 1}) {
+            int ni = i + di;
+            if (ni < 0 || ni >= G.nx) continue;
+            Node m = G.id(ni, j, m2l);
+            if (who[m] >= 0 && who[m] != who[n] && !m2adjOk(n, m)) return false;
+            if (xkind[n] && ((blocked[m] && pin_owner[m] != who[n]) || offgrid.count(m))) return false;
+            if (xkind[n]) {
+                for (int dj : {-1, 1}) {
+                    int nj = j + dj;
+                    if (nj < 0 || nj >= G.ny) continue;
+                    Node dm = G.id(ni, nj, m2l);
+                    if (xkind[dm] && who[dm] >= 0 && who[dm] != who[n]) return false;
+                }
+            }
+        }
         return true;
     };
     // certify a conflicting same-track M2 pair by flipping via(s) to cross pads
@@ -1509,6 +1725,20 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 if (G.Lr(a) != G.Lr(b)) { pad[a] = 1; pad[b] = 1; }
             }
         }
+        // Clear stale xkind bits on nodes that are no longer valid cross-pad candidates
+        if (use_r2) {
+            size_t base = static_cast<size_t>(m2l) * plane32;
+            for (size_t idx = base; idx < base + plane32; ++idx) {
+                if (!xkind[idx]) continue;
+                Node n = static_cast<Node>(idx);
+                bool invalid = who[idx] < 0 || !pad[idx] || offgrid.count(n);
+                if (!invalid && m2l == 1 && who[idx - plane32] == who[idx]) {
+                    auto ak = access_kind.find(static_cast<Node>(idx - plane32));
+                    if (ak != access_kind.end() && ak->second == 1) invalid = true;
+                }
+                if (invalid) xkind[idx] = 0;
+            }
+        }
         auto legalPair = [&](Node a, Node b) {
             int l = G.Lr(a);
             if (l == 0) return false;
@@ -1528,8 +1758,20 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                         if (!m2pairOk(n, m) && !m2certify(n, m, static_cast<int>(id), who[m])) c = true;
                     }
                     int i = G.I(n), j = G.J(n);
-                    if (i > 0) { Node m = G.id(i - 1, j, m2l); if (who[m] >= 0 && who[m] != static_cast<int>(id) && !m2adjOk(n, m)) c = true; }
-                    if (i + 1 < G.nx) { Node m = G.id(i + 1, j, m2l); if (who[m] >= 0 && who[m] != static_cast<int>(id) && !m2adjOk(n, m)) c = true; }
+                    for (int di : {-1, 1}) {
+                        int ni = i + di;
+                        if (ni < 0 || ni >= G.nx) continue;
+                        Node m = G.id(ni, j, m2l);
+                        if (who[m] >= 0 && who[m] != static_cast<int>(id) && !m2adjOk(n, m)) c = true;
+                        if (xkind[n]) {
+                            for (int dj : {-1, 1}) {
+                                int nj = j + dj;
+                                if (nj < 0 || nj >= G.ny) continue;
+                                Node dm = G.id(ni, nj, m2l);
+                                if (xkind[dm] && who[dm] >= 0 && who[dm] != static_cast<int>(id)) c = true;
+                            }
+                        }
+                    }
                 } else {
                     for (int q = 0; q < k; ++q) c |= who[nb[q]] >= 0 && who[nb[q]] != static_cast<int>(id) && !legalPair(n, nb[q]);
                 }
@@ -1542,7 +1784,6 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         }
         return count;
     };
-    const bool trace = std::getenv("FASTPNR_TRACE") != nullptr;
     auto sumStats = [&]() {
         long s = 0, f = 0, p = 0;
         for (const auto& c : ctxs) { s += c.stat_searches; f += c.stat_fallbacks; p += c.stat_pops; }
@@ -1552,6 +1793,12 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     if (trace) {
         auto [ss, sf, sp] = sumStats();
         fprintf(stderr, "dr initial conflicts %ld after %.0f ms (%ld searches, %ld fallbacks, %ld nodes expanded)\n", best, msSince(t1), ss, sf, sp);
+    } else if (show_progress && (printed_sub || msSince(t1) >= 500.0)) {
+        fprintf(stderr, "[fastpnr]   droute initial done: %zu nets, %ld conflicts (%.1f s)\n",
+                nets.size(), best, msSince(t1) / 1000.0);
+        fflush(stderr);
+        last_progress = std::chrono::steady_clock::now();
+        printed_sub = true;
     }
     int stall = 0;
     std::vector<int> victim_list;
@@ -1559,7 +1806,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         res.iterations = it;
         std::vector<char> bad(nets.size(), 0);
         conflicts(&bad);
-        pres *= 1.5;
+        pres = std::min(500.0, pres * 1.5);
         if (stall >= 3) {
             std::vector<char> core = bad;
             for (size_t id = 0; id < nets.size(); ++id) {
@@ -1589,12 +1836,20 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         }
         victim_list.clear();
         for (int id : order) if (bad[id]) victim_list.push_back(id);
-        routeBatch(victim_list, 1 + it / 4, true);
+        char iter_label[32];
+        snprintf(iter_label, sizeof(iter_label), "iter %d", it);
+        routeBatch(victim_list, 1 + it / 4, true, iter_label);
         long c = conflicts(nullptr);
         if (trace) {
             auto [ss, sf, sp] = sumStats();
             fprintf(stderr, "dr iter %d victims %zu conflicts %ld at %.0f ms (%ld searches, %ld fallbacks, %ld nodes expanded)\n", it, victim_list.size(), c,
                     msSince(t1), ss, sf, sp);
+        } else if (show_progress && (msSince(last_progress) >= 1000.0 || (printed_sub && c == 0))) {
+            fprintf(stderr, "[fastpnr]   droute iter %d/%d: %zu victims, %ld conflicts (%.1f s)\n",
+                    it, opt.max_iterations, victim_list.size(), c, msSince(t1) / 1000.0);
+            fflush(stderr);
+            last_progress = std::chrono::steady_clock::now();
+            printed_sub = true;
         }
         if (c < best && !(victim_list.size() <= 30 && best - c <= 4 && c > 4)) { best = c; stall = 0; }
         else { if (c < best) best = c; if (++stall >= opt.patience) break; }
@@ -1623,9 +1878,10 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         }
         return a;
     };
-    // R3: every non-driver (sink) pin whose cumulative metal/gate ratio exceeds the
-    // Lean-proved bound counts one violation. Pins without antenna data are skipped.
+    // R3: cumulative antenna check (Ant.b: total net metal area / total connected sink gate area > 200).
+    // All gate pins on the same metal polygon share plasma charge during etch; nets with no gate pins skip.
     auto antennaCheck = [&](const std::vector<std::pair<int, int>>& idents, double area_um2) {
+        double total_ga = 0;
         for (const auto& [ci, k] : idents) {
             if (ci < 0 || k < 0) continue;
             const FpComponent& c = fp.components[static_cast<size_t>(ci)];
@@ -1634,8 +1890,9 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
             if (inst.cell->pins[static_cast<size_t>(k)].dir == PinDir::OUTPUT) continue;
             int lp = c.macro->pinIndex(inst.cell->pins[static_cast<size_t>(k)].name);
             double ga = lp >= 0 ? c.macro->pins[static_cast<size_t>(lp)].antenna_gate_area : 0;
-            if (ga > 0 && area_um2 / ga > LR::kAntennaMaxCumRatio) ++res.antenna_violations;
+            if (ga > 0) total_ga += ga;
         }
+        if (total_ga > 0 && area_um2 / total_ga > LR::kAntennaMaxCumRatio) ++res.antenna_violations;
     };
     std::vector<int> mark(N, 0);
     int stamp = 0;
@@ -1758,12 +2015,14 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 continue;
             }
             int l = std::min(G.Lr(a), G.Lr(b));
-            // R2: a certified M2 via is emitted with its cross-pad variant
+            // R2: a certified M2 via is emitted with its cross-pad variant (never override Via1_YY!)
             Node m2node = G.Lr(a) == m2l ? a : G.Lr(b) == m2l ? b : kNone;
+            Node low_node = std::min(a, b);
+            bool vert_m1 = l == 0 && access_kind.count(low_node) && access_kind[low_node] == 1;
             std::string name;
-            if (m2node != kNone && use_r2 && xkind[m2node] && ((l == 0 && have_via1x) || (l == m2l && have_via2x)))
+            if (vert_m1) name = via1v.name;
+            else if (m2node != kNone && use_r2 && xkind[m2node] && ((l == 0 && have_via1x) || (l == m2l && have_via2x)))
                 name = l == 0 ? via1x.name : via2x.name;
-            else if (l == 0 && access_kind.count(std::min(a, b)) && access_kind[std::min(a, b)] == 1) name = via1v.name;
             else name = via[l].name;
             out.vias.push_back({name, G.lef[l], G.xs[G.I(a)], G.ys[G.J(a)]});
         }

@@ -544,6 +544,10 @@ PlaceResult placeDesign(Floorplan& fp, const CellNetlist& nl, const Lef& lef, co
     Spreader spreader(fp, m, opt.target_density, 8);
     std::vector<double> ux = m.x, uy = m.y;
     std::vector<double> wx(n), wy(n);
+    const bool trace = std::getenv("FASTPNR_TRACE") != nullptr;
+    const bool show_progress = opt.progress && !trace;
+    auto last_progress = t0;
+    bool printed_sub = false;
     double best_gap = 1e300;
     int stalled = 0;
     for (int it = 1; it <= opt.max_iterations; ++it) {
@@ -560,7 +564,14 @@ PlaceResult placeDesign(Floorplan& fp, const CellNetlist& nl, const Lef& lef, co
         double gap = upper > 0 ? (upper - lower) / upper : 0;
         if (gap < best_gap - 0.002) { best_gap = gap; stalled = 0; }
         else if (gap < 0.5 && ++stalled >= 5) break;
-        if (std::getenv("FASTPNR_TRACE")) fprintf(stderr, "gp %d lower %.0f upper %.0f gap %.3f\n", it, lower / lef.dbu, upper / lef.dbu, gap);
+        if (trace) fprintf(stderr, "gp %d lower %.0f upper %.0f gap %.3f\n", it, lower / lef.dbu, upper / lef.dbu, gap);
+        else if (show_progress && msSince(last_progress) >= 1000.0) {
+            fprintf(stderr, "[fastpnr]   global place iter %d/%d: HPWL %.0f um, gap %.1f%% (%.1f s)\n",
+                    it, opt.max_iterations, upper / lef.dbu, 100.0 * gap, msSince(t0) / 1000.0);
+            fflush(stderr);
+            last_progress = std::chrono::steady_clock::now();
+            printed_sub = true;
+        }
         if (gap < opt.stop_gap) break;
         // Anchors towards the spread positions, stronger each iteration
         double alpha = 0.01 * std::pow(1.3, it);
@@ -576,6 +587,13 @@ PlaceResult placeDesign(Floorplan& fp, const CellNetlist& nl, const Lef& lef, co
     m.y = uy;
     res.hpwl_global = m.hpwl() / lef.dbu;
     res.ms_global = msSince(t0);
+    if (show_progress && (printed_sub || res.ms_global >= 500.0)) {
+        fprintf(stderr, "[fastpnr]   global place done: %d iters, HPWL %.0f um (%.1f s)\n",
+                res.iterations, res.hpwl_global, res.ms_global / 1000.0);
+        fflush(stderr);
+        last_progress = std::chrono::steady_clock::now();
+        printed_sub = true;
+    }
 
     // ------------------------------------------------ legalization
     auto t1 = std::chrono::steady_clock::now();
@@ -665,6 +683,13 @@ PlaceResult placeDesign(Floorplan& fp, const CellNetlist& nl, const Lef& lef, co
     res.avg_displacement = disp_sum / n / lef.dbu;
     res.hpwl_legal = m.hpwl() / lef.dbu;
     res.ms_legal = msSince(t1);
+    if (show_progress && (printed_sub || res.ms_legal >= 500.0)) {
+        fprintf(stderr, "[fastpnr]   legalize done: HPWL %.0f um, avg disp %.2f um (%.1f s)\n",
+                res.hpwl_legal, res.avg_displacement, res.ms_legal / 1000.0);
+        fflush(stderr);
+        last_progress = std::chrono::steady_clock::now();
+        printed_sub = true;
+    }
 
     // ------------------------------------------------ detailed placement
     auto t2 = std::chrono::steady_clock::now();
@@ -902,6 +927,13 @@ PlaceResult placeDesign(Floorplan& fp, const CellNetlist& nl, const Lef& lef, co
                 } else {
                     m.flip_x[c] ^= 1;
                 }
+            }
+            if (show_progress && (printed_sub || msSince(last_progress) >= 1000.0)) {
+                fprintf(stderr, "[fastpnr]   detailed place pass %d/%d: %d moves (%.1f s)\n",
+                        pass + 1, opt.detailed_passes, improved, msSince(t2) / 1000.0);
+                fflush(stderr);
+                last_progress = std::chrono::steady_clock::now();
+                printed_sub = true;
             }
             if (!improved) break;
         }
