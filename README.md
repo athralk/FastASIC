@@ -50,6 +50,14 @@ make test
 
 ## Using it
 
+To run the whole flow from RTL through routed DEF, SPEF, slow-corner timing and GDS, try the ALU example.
+
+```bash
+tools/fastflow.sh bench/flow/alu.v --top ALU --threads 8 --no-png
+```
+
+The results go to `/tmp/fastflow_ALU` by default. Use `--out DIR` to choose another directory. Omit `--no-png` to render full-chip and close-up previews. GDS export uses KLayout from `~/ttsetup/venv` or the Docker fallback. This iteration flow uses delay mapping and skips equivalence checking. Run equivalence, DRC and LVS separately before relying on the layout.
+
 Synthesize a design onto sg13cmos5l cells, optimized for area, and write the netlist:
 
 ```bash

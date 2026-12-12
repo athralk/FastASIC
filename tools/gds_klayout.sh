@@ -3,21 +3,29 @@
 # is merged with the real standard-cell (and SRAM) layouts into one GDS, then drawn with IHP's
 # layer colours: the whole chip, and a close-up of its centre.
 #
-# usage: tools/gds_klayout.sh <routed.def> [out_dir, default: next to the DEF] [--gui]
+# usage: tools/gds_klayout.sh <routed.def> [out_dir, default: next to the DEF] [--gui | --no-png]
 #   writes <name>.gds, <name>.png and <name>.zoom.png
 #   --gui opens the GDS in KLayout's window instead of drawing pictures (WSLg or any X display)
+#   --no-png stops after writing the GDS
 set -euo pipefail
 
 DEF=$(realpath "$1")
-OUT=$(realpath "${2:-$(dirname "$DEF")}")
-GUI=""
-for a in "$@"; do [ "$a" = --gui ] && GUI=1; done
-[ "${2:-}" = --gui ] && OUT=$(dirname "$DEF")
+shift
+OUT=$(dirname "$DEF")
+MODE=render
+for a in "$@"; do
+    case "$a" in
+        --gui) MODE=gui ;;
+        --no-png) MODE=skip ;;
+        *) OUT=$a ;;
+    esac
+done
 IMAGE=${OPENLANE_IMAGE:-ghcr.io/efabless/openlane2:2.3.10}
 PDK_DIR=${PDK_ROOT:-$HOME/ttsetup/pdk}
 NAME=$(basename "$DEF" .def)
 TECH=/pdk/ihp-sg13cmos5l/libs.tech/klayout/tech
 mkdir -p "$OUT"
+OUT=$(realpath "$OUT")
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 cp "$DEF" "$TMP/in.def"
@@ -68,7 +76,8 @@ grep '^GDS ' "$TMP/convert.log"
 cp "$TMP/out.gds" "$OUT/$NAME.gds"
 echo "wrote $OUT/$NAME.gds"
 
-if [ -n "$GUI" ]; then
+if [ "$MODE" = skip ]; then exit 0; fi
+if [ "$MODE" = gui ]; then
     docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e DISPLAY="${DISPLAY:-:0}" -v /tmp/.X11-unix:/tmp/.X11-unix \
         -v "$OUT:/o:ro" -v "$PDK_DIR:/pdk:ro" "$IMAGE" klayout -l "$TECH/sg13cmos5l.lyp" "/o/$NAME.gds"
     exit 0
