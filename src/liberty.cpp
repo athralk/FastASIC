@@ -318,6 +318,7 @@ class Converter {
         }
         if (std::string_view v = g.attr("max_capacitance"); !v.empty()) pin.max_cap = number(v) * cap_scale;
         if (std::string_view v = g.attr("max_transition"); !v.empty()) pin.max_transition = number(v) * time_scale;
+        if (std::string_view v = g.attr("max_fanout"); !v.empty()) pin.max_fanout = number(v);
         if (std::string_view v = g.attr("clock"); !v.empty()) pin.is_clock = v == "true";
         if (std::string_view v = g.attr("function"); !v.empty()) pin.function = std::string(v);
         if (std::string_view v = g.attr("three_state"); !v.empty()) pin.three_state = std::string(v);
@@ -484,6 +485,15 @@ public:
         lib.nom_voltage = number(root.attr("nom_voltage"));
         lib.nom_temperature = number(root.attr("nom_temperature"));
         lib.leakage_unit = std::string(root.attr("leakage_power_unit"));
+        if (std::string_view v = root.attr("default_max_transition"); !v.empty()) {
+            lib.default_max_transition = number(v) * time_scale;
+        }
+        if (std::string_view v = root.attr("default_max_capacitance"); !v.empty()) {
+            lib.default_max_cap = number(v) * cap_scale;
+        }
+        if (std::string_view v = root.attr("default_max_fanout"); !v.empty()) {
+            lib.default_max_fanout = number(v);
+        }
 
         for (const Group& g : root.groups) {
             if (g.type == "type" && !g.args.empty()) {

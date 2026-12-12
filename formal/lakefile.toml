@@ -8,3 +8,7 @@ name = "FastRules"
 [[lean_exe]]
 name = "export-rules"
 root = "Main"
+
+[[lean_exe]]
+name = "export-timing-rules"
+root = "ExportTiming"

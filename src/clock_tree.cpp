@@ -1,4 +1,5 @@
 #include "../include/clock_tree.hpp"
+#include "../include/generated_timing_rules.hpp"
 #include <algorithm>
 #include "../include/timer.hpp"
 #include <cmath>
@@ -153,7 +154,7 @@ using Check = std::tuple<std::string, std::string, Edge>;
 using Slacks = std::map<Check, double>;
 
 // The timer follows instance cell pointers for delays, slews and constraints.
-Slacks cornerSlacks(CellNetlist nl, const Library& corner, const Sdc& sdc, bool late) {
+std::pair<Slacks, Slacks> cornerChecks(CellNetlist nl, const Library& corner, const Sdc& sdc) {
     for (auto& inst : nl.instances) {
         const LibCell* cell = corner.find(inst.cell->name);
         if (!cell || cell->pins.size() != inst.pin_net.size())
@@ -169,13 +170,13 @@ Slacks cornerSlacks(CellNetlist nl, const Library& corner, const Sdc& sdc, bool 
         inst.pin_net = std::move(nets);
         inst.cell = cell;
     }
-    Slacks result;
+    Slacks setup, hold;
     for (const auto& ep : analyzeNetlistTiming(nl, corner, sdc, {0}).endpoints) {
-        if (ep.max != late) continue;
-        auto entry = result.emplace(Check{ep.pin, ep.check, ep.edge}, ep.slack);
+        Slacks& target = ep.max ? setup : hold;
+        auto entry = target.emplace(Check{ep.pin, ep.check, ep.edge}, ep.slack);
         entry.first->second = std::min(entry.first->second, ep.slack);
     }
-    return result;
+    return {std::move(setup), std::move(hold)};
 }
 
 double worstEdge(const Slacks& slacks, const std::string& pin, const char* check) {
@@ -203,21 +204,27 @@ HoldRepairReport repairFastHoldPaths(CellNetlist& nl, const Library& lib, const 
     const LibCell* delay = lib.find("sg13cmos5l_dlygate4sd3_1");
     int in_pin, out_pin;
     if (!findBufferPins(delay, in_pin, out_pin)) throw std::runtime_error("hold repair: missing IHP delay cell");
-    auto hold = cornerSlacks(nl, fast, constraints, false);
-    auto setup = cornerSlacks(nl, slow, constraints, true);
+    auto hold = cornerChecks(nl, fast, constraints).second;
+    auto slow_checks = cornerChecks(nl, slow, constraints);
+    Slacks setup = std::move(slow_checks.first);
+    Slacks slow_hold = std::move(slow_checks.second);
+    auto worstHold = [](const Slacks& fh, const Slacks& sh, const std::string& pin) {
+        return std::min(worstEdge(fh, pin, "hold"), worstEdge(sh, pin, "hold"));
+    };
     struct Sink { size_t inst, pin; std::string name; };
     std::vector<Sink> sinks;
     for (size_t i = 0; i < nl.instances.size(); ++i) {
         const auto& inst = nl.instances[i];
-        if (!inst.cell->is_sequential) continue;
+        if (!inst.cell->is_sequential && !inst.cell->is_macro) continue;
         for (size_t k = 0; k < inst.pin_net.size(); ++k) {
+            if (inst.pin_net[k] < 2) continue;
             auto name = inst.name + "/" + inst.cell->pins[k].name;
-            if (std::isfinite(worstEdge(hold, name, "hold"))) sinks.push_back({i, k, name});
+            if (std::isfinite(worstHold(hold, slow_hold, name))) sinks.push_back({i, k, name});
         }
     }
     auto eligible = [&](const Sink& sink) {
         double margin = worstEdge(setup, sink.name, "setup");
-        return worstEdge(hold, sink.name, "hold") < 0 && std::isfinite(margin) && margin > 0;
+        return worstHold(hold, slow_hold, sink.name) < 0 && std::isfinite(margin) && margin > 0;
     };
     int added = 0;
     // Try independent endpoints together. Split a rejected batch so one
@@ -239,31 +246,44 @@ HoldRepairReport repairFastHoldPaths(CellNetlist& nl, const Library& lib, const 
             }
             CellNetlist trial = nl;
             BufferNames names(trial);
+            int batch_added = 0;
             for (size_t j = begin; j < end; ++j) {
                 const auto& sink = todo[j];
-                std::string name = names.reserve("hold_buf_" + std::to_string(added + j - begin));
-                int net = trial.addNet(name + "_n");
-                auto& input = trial.instances[sink.inst].pin_net[sink.pin];
-                CellNetlist::Instance inst{name, delay, std::vector<int>(delay->pins.size(), -1)};
-                inst.pin_net[in_pin] = input;
-                inst.pin_net[out_pin] = net;
-                input = net;
-                trial.instances.push_back(std::move(inst));
-            }
-            auto candidate_hold = cornerSlacks(trial, fast, constraints, false);
-            bool improves = preservesChecks(hold, candidate_hold);
-            for (size_t j = begin; improves && j < end; ++j)
-                improves = worstEdge(candidate_hold, todo[j].name, "hold") >
-                           worstEdge(hold, todo[j].name, "hold") + 1e-6;
-            if (improves) {
-                auto candidate_setup = cornerSlacks(trial, slow, constraints, true);
-                if (preservesChecks(setup, candidate_setup)) {
-                    nl = std::move(trial);
-                    hold = std::move(candidate_hold);
-                    setup = std::move(candidate_setup);
-                    added += static_cast<int>(end - begin);
-                    return;
+                // Rule L5 (hold_buffer_count_sound): compute exact one-shot delay-cell count
+                // k = ceil(-hold_slack / kDlyFastMinPs), capped if setup margin is tight.
+                double hviol = -worstHold(hold, slow_hold, sink.name);
+                double smargin = worstEdge(setup, sink.name, "setup");
+                int k = std::max(1, static_cast<int>(std::ceil(hviol / fastasic::timing_rules::kDlyFastMinPs)));
+                if (k > 1 && k * fastasic::timing_rules::kDlySlowMaxPs > smargin) k = 1;
+                k = std::min(k, 4);
+                int cur_net = trial.instances[sink.inst].pin_net[sink.pin];
+                for (int step = 0; step < k; ++step) {
+                    std::string name = names.reserve("hold_buf_" + std::to_string(added + batch_added));
+                    int net = trial.addNet(name + "_n");
+                    CellNetlist::Instance inst{name, delay, std::vector<int>(delay->pins.size(), -1)};
+                    inst.pin_net[in_pin] = cur_net;
+                    inst.pin_net[out_pin] = net;
+                    trial.instances.push_back(std::move(inst));
+                    cur_net = net;
+                    batch_added++;
                 }
+                trial.instances[sink.inst].pin_net[sink.pin] = cur_net;
+            }
+            auto candidate_hold = cornerChecks(trial, fast, constraints).second;
+            auto [candidate_setup, candidate_slow_hold] = cornerChecks(trial, slow, constraints);
+            bool improves = preservesChecks(hold, candidate_hold) &&
+                            preservesChecks(slow_hold, candidate_slow_hold) &&
+                            preservesChecks(setup, candidate_setup);
+            for (size_t j = begin; improves && j < end; ++j)
+                improves = worstHold(candidate_hold, candidate_slow_hold, todo[j].name) >
+                           worstHold(hold, slow_hold, todo[j].name) + 1e-6;
+            if (improves) {
+                nl = std::move(trial);
+                hold = std::move(candidate_hold);
+                slow_hold = std::move(candidate_slow_hold);
+                setup = std::move(candidate_setup);
+                added += batch_added;
+                return;
             }
             if (end - begin > 1) {
                 size_t mid = begin + (end - begin) / 2;
@@ -275,7 +295,7 @@ HoldRepairReport repairFastHoldPaths(CellNetlist& nl, const Library& lib, const 
         if (added == previous) break;
     }
     int remaining = std::count_if(sinks.begin(), sinks.end(), [&](const Sink& sink) {
-        return worstEdge(hold, sink.name, "hold") < 0;
+        return worstHold(hold, slow_hold, sink.name) < 0;
     });
     return {added, remaining};
 }

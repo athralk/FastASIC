@@ -47,6 +47,7 @@ test: $(TARGET) $(LSTA) $(PNR) $(STA_CHECK) $(SAT_CHECK) $(SPEF_CHECK)
 formal:
 	cd formal && lake build
 	cd formal && lake exe export-rules ../include/generated_pdk_rules.hpp
+	cd formal && lake exe export-timing-rules ../include/generated_timing_rules.hpp
 
 clean:
 	rm -f $(TARGET) $(LSTA) $(PNR) $(STA_CHECK) $(SAT_CHECK) $(SPEF_CHECK)

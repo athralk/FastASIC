@@ -1,15 +1,20 @@
 // lsta: a light static timing analyser for gate-level netlists (Yosys / OpenLane output)
 #include "../include/cell_netlist.hpp"
 #include "../include/clock_tree.hpp"
+#include "../include/resizer.hpp"
 #include "../include/liberty.hpp"
 #include "../include/sdc.hpp"
 #include "../include/spef.hpp"
 #include "../include/timer.hpp"
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <dirent.h>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <sstream>
 
 namespace {
@@ -28,15 +33,53 @@ int usage() {
               << "  -cts BUF         build a balanced clock buffer tree from cell BUF before timing\n"
               << "  -cts_fanout N    max fanout per clock buffer (default 8)\n"
               << "  -spef FILE       post-route SPEF wire parasitics (wire C + Elmore RC delay)\n"
-              << "  -write FILE      write the (clock-tree) netlist as structural Verilog\n";
+              << "  -resize          apply Lean-proved O(1) rule resizer (repair_design + size_up + pin_swap + split_load)\n"
+              << "  -write FILE      write the (clock-tree / resized) netlist as structural Verilog\n";
     return 2;
 }
 
-std::string cornerLib(const std::string& corner) {
+std::string pdkBase() {
     const char* root = std::getenv("PDK_ROOT");
     std::string base = root ? root : std::string(std::getenv("HOME") ? std::getenv("HOME") : "") + "/ttsetup/pdk";
+    return base + "/ihp-sg13cmos5l";
+}
+
+std::string cornerLib(const std::string& corner) {
     std::string file = corner == "fast" ? "fast_1p32V_m40C" : corner == "slow" ? "slow_1p08V_125C" : "typ_1p20V_25C";
-    return base + "/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_" + file + ".lib";
+    return pdkBase() + "/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_" + file + ".lib";
+}
+
+std::vector<std::string> findSramLibs(const std::string& netlist_path, const std::string& corner) {
+    std::vector<std::string> out;
+    std::ifstream in(netlist_path);
+    if (!in) return out;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string text = ss.str();
+    std::set<std::string> macros;
+    for (size_t at = text.find("RM_IHPSG13_"); at != std::string::npos; at = text.find("RM_IHPSG13_", at + 1)) {
+        size_t end = at;
+        while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '_')) end++;
+        macros.insert(text.substr(at, end - at));
+    }
+    if (macros.empty()) return out;
+    std::string dir = pdkBase() + "/libs.ref/sg13cmos5l_sram/lib/";
+    if (DIR* d = opendir(dir.c_str())) {
+        std::vector<std::string> entries;
+        while (dirent* e = readdir(d)) entries.push_back(e->d_name);
+        closedir(d);
+        std::sort(entries.begin(), entries.end());
+        for (const auto& m : macros) {
+            std::string prefix = m + "_" + corner;
+            for (const auto& f : entries) {
+                if (f.rfind(prefix, 0) == 0 && f.size() > 4 && f.compare(f.size() - 4, 4, ".lib") == 0) {
+                    out.push_back(dir + f);
+                    break;
+                }
+            }
+        }
+    }
+    return out;
 }
 
 double ms(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -50,7 +93,7 @@ int main(int argc, char* argv[]) {
     std::string sdc_path, spef_path, netlist_path, endpoints_path, corner = "typ";
     double period = 10000;
     TimerOptions options;
-    bool quiet = false;
+    bool quiet = false, do_resize = false;
     std::string cts_buffer, write_path;
     int cts_fanout = 8;
     try {
@@ -67,12 +110,16 @@ int main(int argc, char* argv[]) {
             else if (a == "-cts" && v) cts_buffer = argv[++i];
             else if (a == "-cts_fanout" && v) cts_fanout = std::stoi(argv[++i]);
             else if (a == "-spef" && v) spef_path = argv[++i];
+            else if (a == "-resize") do_resize = true;
             else if (a == "-write" && v) write_path = argv[++i];
             else if (!a.empty() && a[0] == '-') return usage();
             else netlist_path = a;
         }
         if (netlist_path.empty()) return usage();
-        if (libs.empty()) libs.push_back(cornerLib(corner));
+        if (libs.empty()) {
+            libs.push_back(cornerLib(corner));
+            for (const auto& s : findSramLibs(netlist_path, corner)) libs.push_back(s);
+        }
 
         auto t0 = std::chrono::steady_clock::now();
         Library lib = readLiberty(libs[0]);
@@ -117,6 +164,16 @@ int main(int argc, char* argv[]) {
             ClockTreeReport ct = insertClockTree(netlist, lib, port, cto);
             std::cout << "Clock tree: " << ct.sinks << " sinks, " << ct.buffers << " x " << cts_buffer << ", " << ct.levels
                       << " levels\n";
+        }
+        if (do_resize) {
+            ResizeOptions ropts;
+            for (const auto& c : sdc.clocks)
+                for (const auto& s : c.sources) ropts.skip_ports.insert(s);
+            ResizeReport rr = resizeByRules(netlist, lib, ropts);
+            std::cout << "Rule resizer (" << std::fixed << std::setprecision(1) << rr.ms
+                      << " ms): design_up " << rr.design_upsized << ", design_buf " << rr.design_buffers
+                      << ", size_up " << rr.timing_upsized << ", pin_swap " << rr.pins_swapped
+                      << ", split_load " << rr.loads_split << "\n";
         }
         if (!write_path.empty()) {
             std::ofstream out(write_path);

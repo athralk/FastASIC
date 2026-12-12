@@ -60,6 +60,7 @@ struct LibPin {
     // for early (min) analysis; equal to rise_cap / fall_cap when the library gives no range
     double rise_cap_min = 0, rise_cap_max = 0, fall_cap_min = 0, fall_cap_max = 0;
     double max_cap = 0, max_transition = 0;       // fF, ps (0: not given)
+    double max_fanout = 0;                        // 0: not given (use Library::default_max_fanout)
     bool is_clock = false;
     std::string function;                         // Boolean function of an output, e.g. "!(A*B)"
     std::string three_state;                      // tri-state enable condition (ebufn, einvn), empty for normal outputs
@@ -108,6 +109,9 @@ struct Library {
     double time_unit_ps = 1000;   // the library's time unit (SDC files use it too)
     SlewThresholds slew_thresholds;   // see LibCell::slew_thresholds; SDC slews are in this library's terms
     double cap_unit_ff = 1000;    // the library's capacitance unit
+    double default_max_transition = 0; // ps (0: not given)
+    double default_max_cap = 0;        // fF (0: not given)
+    double default_max_fanout = 0;     // 0: not given
     std::vector<LibCell> cells;
     std::unordered_map<std::string, int> cell_index;
 

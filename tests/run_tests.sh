@@ -152,6 +152,14 @@ if [ -f "$PDK_LIB" ] && [ -x "$LSTA" ]; then
     done < <(bash "$DIR/lsta_golden.sh" "$LSTA")
     check "hold repair needs a fast violation and sufficient slow setup" 0 "checks passed" \
         python3 "$DIR/hold_repair.py" "$BIN" "$LSTA"
+    check "lsta auto-loads PDK SRAM libraries without -lib" 0 "Fmax" \
+        "$LSTA" -q -corner slow "$DIR/../bench/sta/netlists/sram_buffer.v"
+    check "Lean-backed rule resizer (SAT equiv + Fmax gain + 0 design-rule violations)" 0 "rule resizer verified" \
+        python3 "$DIR/compiler/rule_resizer.py" "$BIN" "$LSTA"
+    sram_hr_tmp=$(mktemp)
+    check "built-in dual-corner hold repair clears SRAM hold violations (fast & slow, SAT-proven)" 0 "original vs cells: PASS" \
+        bash -c '"$1" -q --map delay -o "$4" "$3" && "$2" -q -corner fast "$4" | grep -qE "hold +[0-9.]+ +0\.00 +[0-9]+ +0$" && "$2" -q -corner slow "$4" | grep -qE "hold +[0-9.]+ +0\.00 +[0-9]+ +0$"' _ "$BIN" "$LSTA" "$DIR/macro/sram_buffer.v" "$sram_hr_tmp"
+    rm -f "$sram_hr_tmp"
     tmpnet=$(mktemp)
     "$LSTA" -q -sdc "$DIR/../bench/sta/propagated.sdc" -cts sg13cmos5l_buf_8 -cts_fanout 6 -write "$tmpnet" "$DIR/../bench/sta/netlists/mul16.v" > /dev/null
     check "netlist write + re-read keeps every slack" 0 "setup         -539.10" "$LSTA" -q -sdc "$DIR/../bench/sta/propagated.sdc" "$tmpnet"
@@ -230,6 +238,8 @@ if [ -f "$PDK_LIB" ] && [ -x "$PNR" ]; then
         -lef "$DIR/pnr/inaccessible.lef" "$DIR/pnr/inaccessible.v"
     check "TT template pins, die boundary and Metal4 supplies" 0 "tile interface verified" \
         python3 "$DIR/pnr/tile_interface.py" "$PNR"
+    check "TT template with SRAM macros (Metal1-Metal4 PDN, auto & explicit placement)" 0 "TT SRAM macro tile verified" \
+        python3 "$DIR/pnr/tt_sram_macro.py" "$PNR"
     # a 52k-cell design: 8 copies of mac32 (generated, too large to keep in the repo)
     python3 "$DIR/../tools/replicate_netlist.py" "$DIR/../bench/sta/netlists/mac32.v" 8 > "$FP_TMP/mac32_x8.v"
     for f in "$DIR"/../bench/sta/netlists/*.v "$FP_TMP/mac32_x8.v"; do

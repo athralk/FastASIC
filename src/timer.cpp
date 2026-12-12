@@ -717,6 +717,38 @@ public:
         }
         res.clock_skew = hi > lo ? hi - lo : 0;
 
+        // Design-rule checks matching LibreLane Checker.{MaxSlew,MaxCap}Violations + max_fanout=16
+        double wslew = kInf, wcap = kInf;
+        for (size_t n = 0; n < nodes.size(); ++n) {
+            const Node& node = nodes[n];
+            if (node.inst < 0) continue;
+            const LibPin& pin = nl.instances[node.inst].cell->pins[node.pin];
+            double max_tran = pin.max_transition > 0 ? pin.max_transition : lib.default_max_transition;
+            if (max_tran > 0) {
+                double s = std::max(slew_max[n * 2 + RISE], slew_max[n * 2 + FALL]);
+                if (s > 0 && std::isfinite(s)) {
+                    double sl = max_tran - s;
+                    wslew = std::min(wslew, sl);
+                    if (sl < -1e-6) res.max_slew_violations++;
+                }
+            }
+            if (node.kind == NodeKind::PIN_OUT && node.net > CellNetlist::kConst1) {
+                double max_cap = pin.max_cap > 0 ? pin.max_cap : lib.default_max_cap;
+                if (max_cap > 0) {
+                    double c = std::max(net_cap[node.net][RISE * 2 + 0], net_cap[node.net][FALL * 2 + 0]);
+                    double sl = max_cap - c;
+                    wcap = std::min(wcap, sl);
+                    if (sl < -1e-6) res.max_cap_violations++;
+                }
+                double max_fo = pin.max_fanout > 0 ? pin.max_fanout
+                              : (lib.default_max_fanout > 0 ? lib.default_max_fanout : 16.0);
+                if (!clock_net[n] && static_cast<double>(net_loads[node.net].size()) > max_fo + 1e-6)
+                    res.max_fanout_violations++;
+            }
+        }
+        res.worst_slew_slack = wslew == kInf ? 0 : wslew;
+        res.worst_cap_slack = wcap == kInf ? 0 : wcap;
+
         std::stable_sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.slack < b.slack; });
         std::map<int, bool> seen_max, seen_min;   // one path per endpoint pin
         for (const Candidate& c : cands) {
@@ -791,6 +823,11 @@ void printTimingResult(std::ostream& out, const TimingResult& r) {
         << std::setw(12) << r.hold_violations << "\n";
     if (r.min_period > 0) {
         out << "Minimum period " << f2(r.min_period) << " ps  ->  Fmax " << f2(1e6 / r.min_period) << " MHz\n";
+    }
+    if (r.max_slew_violations > 0 || r.max_cap_violations > 0 || r.max_fanout_violations > 0) {
+        out << "Design rules: max_slew violations " << r.max_slew_violations << " (worst " << f2(r.worst_slew_slack)
+            << " ps), max_cap violations " << r.max_cap_violations << " (worst " << f2(r.worst_cap_slack)
+            << " fF), max_fanout " << r.max_fanout_violations << "\n";
     }
     out << "Runtime: build " << f2(r.ms_build) << " ms, analysis " << f2(r.ms_analyze) << " ms\n";
 }

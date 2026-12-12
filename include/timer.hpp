@@ -57,6 +57,8 @@ struct TimingResult {
     double area = 0, leakage = 0;
     double wns_setup = 0, tns_setup = 0, wns_hold = 0, tns_hold = 0;
     int setup_endpoints = 0, hold_endpoints = 0, setup_violations = 0, hold_violations = 0;
+    int max_slew_violations = 0, max_cap_violations = 0, max_fanout_violations = 0;
+    double worst_slew_slack = 0, worst_cap_slack = 0;
     double min_period = 0;                 // smallest period meeting every setup check
     double clock_skew = 0;                 // max - min clock arrival over registers
     std::vector<TimingPath> setup_paths, hold_paths;   // worst first

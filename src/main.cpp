@@ -17,6 +17,7 @@
 #include "../include/cut_mapper.hpp"
 #include "../include/balance.hpp"
 #include "../include/clock_tree.hpp"
+#include "../include/resizer.hpp"
 #include "../include/timer.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -74,9 +75,9 @@ BlackBoxModule blackBoxFromCell(const LibCell& cell) {
 }
 
 // A module instantiated but defined nowhere: look for <name>_<corner>*.lib among the PDK SRAMs
-std::string findMacroLibrary(const std::string& name) {
+std::string findMacroLibrary(const std::string& name, const std::string& corner_name = macroCorner) {
     std::string dir = pdkRoot() + "/ihp-sg13cmos5l/libs.ref/sg13cmos5l_sram/lib/";
-    std::string prefix = name + "_" + macroCorner;
+    std::string prefix = name + "_" + corner_name;
     if (DIR* d = opendir(dir.c_str())) {
         std::string found;
         while (dirent* e = readdir(d)) {
@@ -288,6 +289,7 @@ int usage(const char* program) {
               << "                        20 inputs, sampled above; none: skip internal checks during synthesis\n"
               << "  --map area|delay      map onto real sg13cmos5l cells by tree covering (-o then writes cells)\n"
               << "  --buffer-nets | --no-buffer   enable or disable buffering (enabled by --map delay)\n"
+              << "  --resize | --no-resize        enable or disable Lean-proved rule resizer (enabled by --map delay)\n"
               << "  --mapper cut|tree     cut: cut enumeration + Boolean matching (default); tree: tree covering\n"
               << "  --adder STYLE         ripple | brent-kung | sklansky | kogge-stone for +, -, comparisons and\n"
               << "                        multipliers (default ripple; sklansky with --map delay)\n"
@@ -327,6 +329,7 @@ int main(int argc, char* argv[]) {
     std::string netlistPath, libPath, sdcPath;
     bool mapCells = false, nldm = false, treeMapper = false;
     bool noBufferNets = false, forceBufferNets = false;
+    bool noResize = false, forceResize = false;
     MapGoal mapGoal = MapGoal::AREA;
     std::vector<std::string> files;
 
@@ -380,6 +383,8 @@ int main(int argc, char* argv[]) {
             }
             else if (arg == "--no-buffer") noBufferNets = true;
             else if (arg == "--buffer-nets") forceBufferNets = true;
+            else if (arg == "--no-resize") noResize = true;
+            else if (arg == "--resize") forceResize = true;
             else if (arg == "--delay-model" && hasValue) {
                 std::string name = argv[++i];
                 if (name == "rc") delayModel = DelayModel::RC;
@@ -449,16 +454,17 @@ int main(int argc, char* argv[]) {
         if (nldm && runSta) mapCells = true;
         CellNetlist cellNetlist;
         Library lib;
-        auto mappingConstraints = [&]() -> Sdc {
+        auto mappingConstraints = [&](const std::string& fallback_clk = "") -> Sdc {
             if (!sdcPath.empty()) {
                 return readSdc(sdcPath, lib.time_unit_ps, lib.cap_unit_ff);
             } else {
-                // A real clock on the registers' clock port, or a virtual one for combinational designs
+                // A real clock on the registers' (or macro's) clock port, or a virtual one for combinational designs
                 std::ostringstream text;
                 std::string inputs = "[all_inputs]";
+                std::string clk_name = !design.registers.empty() ? design.registers[0].clock : fallback_clk;
                 text << "create_clock -name vclk -period " << constraints.clock_period_ps / lib.time_unit_ps;   // "vclk": virtual unless bound to a port below
-                if (!design.registers.empty()) {
-                    text << " [get_ports {" << design.registers[0].clock << "}]";
+                if (!clk_name.empty()) {
+                    text << " [get_ports {" << clk_name << "}]";
                     inputs = "[all_inputs -no_clocks]";
                 }
                 text << "\n"
@@ -502,9 +508,20 @@ int main(int argc, char* argv[]) {
                 for (const auto& pb : cellNetlist.port_bits) {
                     if (pb.is_input && clock_nets.count(pb.net)) clk_ports.insert(pb.name);
                 }
-                size_t original_instances = cellNetlist.instances.size();
                 // Buffer data first so this pass never subdivides the new clock-tree branches.
-                BufferNetsReport bnr = bufferHighFanoutNets(cellNetlist, lib, 16, "sg13cmos5l_buf_4", clk_ports);
+                // When the Lean-backed rule resizer is enabled, it performs slack-ordered partial
+                // buffering + cloning directly (avoiding blind buffer insertion onto critical paths).
+                bool run_resizer = !noResize && (forceResize || mapGoal == MapGoal::DELAY);
+                BufferNetsReport bnr;
+                ResizeReport rzr;
+                if (run_resizer) {
+                    ResizeOptions ropts;
+                    ropts.output_load_ff = constraints.output_load_ff;
+                    ropts.skip_ports = clk_ports;
+                    rzr = resizeByRules(cellNetlist, lib, ropts);
+                } else {
+                    bnr = bufferHighFanoutNets(cellNetlist, lib, 16, "sg13cmos5l_buf_4", clk_ports);
+                }
                 int cts_bufs = 0;
                 ClockTreeOptions cto;
                 cto.max_fanout = 24;
@@ -518,29 +535,67 @@ int main(int argc, char* argv[]) {
                 const auto prefix = path.parent_path() / "sg13cmos5l_stdcell_";
                 const auto fast = prefix.string() + "fast_1p32V_m40C.lib";
                 const auto slow = prefix.string() + "slow_1p08V_125C.lib";
-                if (clk_ports.size() == 1 && design.macros.empty() &&
+                if (clk_ports.size() == 1 &&
                     path.filename().string().find("sg13cmos5l_stdcell_") == 0 &&
                     std::filesystem::exists(fast) && std::filesystem::exists(slow)) {
-                    auto sdc = mappingConstraints();
+                    auto sdc = mappingConstraints(*clk_ports.begin());
                     if (sdc.clocks.size() == 1 && sdc.clocks[0].sources == std::vector<std::string>{*clk_ports.begin()}) {
                         sdc.clocks[0].propagated = true;
-                        const auto report = repairFastHoldPaths(cellNetlist, lib, readLiberty(fast), readLiberty(slow), sdc);
-                        hold_bufs = report.buffers;
-                        if (report.remaining_data_endpoints)
-                            std::cout << "Hold repair: " << report.remaining_data_endpoints
-                                      << " register data endpoints still violate fast hold\n";
+                        Library fast_lib = readLiberty(fast);
+                        Library slow_lib = readLiberty(slow);
+                        bool macros_ok = true;
+                        std::string missing_macro;
+                        auto mergeCells = [](Library& dst, const Library& src) {
+                            for (const auto& cell : src.cells) {
+                                if (dst.find(cell.name)) continue;
+                                dst.cell_index[cell.name] = static_cast<int>(dst.cells.size());
+                                dst.cells.push_back(cell);
+                            }
+                        };
+                        std::set<std::string> macro_cells;
+                        for (const auto& m : design.macros) macro_cells.insert(m.cell);
+                        for (const auto& mc : macro_cells) {
+                            std::string fpath = findMacroLibrary(mc, "fast");
+                            std::string spath = findMacroLibrary(mc, "slow");
+                            if (fpath.empty() || spath.empty()) {
+                                macros_ok = false;
+                                missing_macro = mc;
+                                break;
+                            }
+                            mergeCells(fast_lib, readLiberty(fpath));
+                            mergeCells(slow_lib, readLiberty(spath));
+                        }
+                        if (macros_ok) {
+                            const auto report = repairFastHoldPaths(cellNetlist, lib, fast_lib, slow_lib, sdc);
+                            hold_bufs = report.buffers;
+                            if (report.remaining_data_endpoints)
+                                std::cout << "Hold repair: " << report.remaining_data_endpoints
+                                          << " sequential/macro endpoints still violate hold\n";
+                        } else {
+                            std::cout << "Skipping hold repair: missing fast/slow corner library for macro " << missing_macro << "\n";
+                        }
                     } else std::cout << "Skipping hold repair: clock constraint does not match design clock\n";
                 } else if (!clk_ports.empty()) {
                     std::cout << "Skipping hold repair: requires a single clock and characterized IHP standard cells\n";
                 }
-                for (size_t i = original_instances; i < cellNetlist.instances.size(); ++i) {
-                    ++mapped.cell_counts[cellNetlist.instances[i].cell->name];
-                }
+                // Rebuild cell_counts after resizing/buffering/CTS/hold repair so summary is exact.
+                mapped.cell_counts.clear();
+                for (const auto& inst : cellNetlist.instances) ++mapped.cell_counts[inst.cell->name];
                 mapped.area = cellNetlist.area();
-                if (cts_bufs > 0 || bnr.buffers_added > 0 || hold_bufs > 0) {
-                    std::cout << "\n=== Net Buffering & Hold Repair ===\n"
+                if (cts_bufs > 0 || bnr.buffers_added > 0 || hold_bufs > 0 ||
+                    rzr.design_upsized > 0 || rzr.design_buffers > 0 || rzr.timing_upsized > 0 ||
+                    rzr.pins_swapped > 0 || rzr.loads_split > 0) {
+                    std::cout << "\n=== Net Buffering, Rule Resizing & Hold Repair ===\n"
                               << "Clock tree buffers: " << cts_bufs << ", high-fanout nets buffered: " << bnr.buffered_nets
                               << " (+" << bnr.buffers_added << " buffers), hold buffers: " << hold_bufs << "\n";
+                    if (rzr.ms > 0) {
+                        std::cout << "Rule resizer (" << std::fixed << std::setprecision(1) << rzr.ms
+                                  << " ms): design_up " << rzr.design_upsized << ", design_buf " << rzr.design_buffers
+                                  << ", size_up " << rzr.timing_upsized << ", pin_swap " << rzr.pins_swapped
+                                  << ", split_load " << rzr.loads_split << ", clone " << rzr.gates_cloned
+                                  << ", weak_buf " << rzr.weak_buffered
+                                  << " (est crit " << rzr.worst_arrival_before_ps << " -> " << rzr.worst_arrival_after_ps << " ps)\n";
+                    }
                 }
             }
             std::cout << "\n=== Technology Mapping (" << lib.name << ", " << (mapGoal == MapGoal::AREA ? "area" : "delay") << ") ===\n";
