@@ -177,6 +177,29 @@ else
     echo "  skipped (IHP PDK not found)"
 fi
 
+echo "Standard cells written in the RTL (kept as they are, like hard macros):"
+if [ -f "$PDK_LIB" ]; then
+    KC_TMP=$(mktemp -d)
+    for m in area delay; do
+        check "kept_cells.v --map $m: all 5 cells kept, equivalence checked" 0 "kept 5" bash -c \
+            "'$BIN' -q --map $m -o '$KC_TMP/kc_$m.v' '$DIR/stdcells/kept_cells.v' | grep -q 'original vs cells: PASS' && echo kept \$(grep -cE 'sg13cmos5l_dlhq_1 c[0-3] |sg13cmos5l_mux4_1 m ' '$KC_TMP/kc_$m.v')"
+    done
+    check "kept_cells.v in lsta: timed through the latch (GATE->Q) and the mux" 0 "c3/GATE (sg13cmos5l_dlhq_1)" \
+        "$LSTA" -paths 20 "$KC_TMP/kc_delay.v"
+    check "kept_cells.v in fastpnr: placed and routed" 0 "0 conflicts, 0 unconnected nets" \
+        "$(dirname "$BIN")/fastpnr" -droute -o "$KC_TMP/kc.def" "$KC_TMP/kc_delay.v"
+    # Timing exceptions: a 24-deep chain of kept mux4 cells fails at 5 ns; false paths through the
+    # muxes and disabled configuration latches exclude it, and the ordinary register path is still timed
+    "$BIN" -q --map delay -o "$KC_TMP/chain.v" "$DIR/stdcells/fabric_chain.v" > /dev/null 2>&1
+    check "fabric chain without exceptions: setup fails" 0 "slack (VIOLATED)" "$LSTA" -sdc "$DIR/stdcells/fabric_base.sdc" "$KC_TMP/chain.v"
+    check "fabric chain with exceptions: 6 endpoint checks excluded, setup met" 0 "excluded, met" bash -c \
+        "out=\$('$LSTA' -sdc '$DIR/stdcells/fabric.sdc' -paths 40 '$KC_TMP/chain.v'); grep -q 'Excluded: 6 endpoint checks' <<< \"\$out\" && grep -qE '^  setup +[0-9]' <<< \"\$out\" && grep -q 'Endpoint:   rb\[3\]_reg/D' <<< \"\$out\" && echo 'excluded, met'"
+    check "lsta -fix-hold: no delay cells on excluded paths" 0 "4 x sg13cmos5l_dlygate4sd3_1" \
+        "$LSTA" -corner fast -sdc "$DIR/stdcells/fabric.sdc" -fix-hold -hold-margin 200 -write "$KC_TMP/chain_fh.v" "$KC_TMP/chain.v"
+    check "set_false_path with two -through lists is refused, not guessed" 0 "several -through options is not supported" bash -c \
+        "cat '$DIR/stdcells/fabric_base.sdc' > '$KC_TMP/two.sdc' && echo 'set_false_path -through [get_pins fab_mux4_1_0/X] -through [get_pins fab_mux4_1_9/X]' >> '$KC_TMP/two.sdc' && '$LSTA' -sdc '$KC_TMP/two.sdc' '$KC_TMP/chain.v'"
+fi
+
 echo "SRAM inference (reg memories -> PDK SRAM macros, checked by co-simulation with IHP's model):"
 if [ -f "$PDK_LIB" ]; then
     for f in "$DIR"/infer/*.v; do
@@ -289,7 +312,7 @@ PY
     # VPWR/VGND stripes, decap fill, antenna check, LEF abstract
     TTDEF="$DIR/../bench/tt/tt_block_1x1_pgvdd.def"
     "$BIN" -q --map delay -o "$FP_TMP/tt.cells.v" "$DIR/../bench/tt/tt_um_fastasic_counter.v" > /dev/null 2>&1
-    check "Tiny Tapeout 1x1 tile: routed without conflicts or opens, antenna-clean" 0 "0 violations, 0 diodes inserted (0 re-routes), 0 left" \
+    check "Tiny Tapeout 1x1 tile: routed without conflicts or opens, antenna-clean" 0 "0 violations, 0 nets moved up a layer, 0 diodes inserted (0 re-routes), 0 left" \
         "$PNR" -tt-def "$TTDEF" -droute -o "$FP_TMP/tt.def" -lef-out "$FP_TMP/tt.lef" -netlist-out "$FP_TMP/tt.final.v" "$FP_TMP/tt.cells.v"
     check "Tiny Tapeout tile: every signal pin exactly where the template puts it" 0 "pins identical" bash -c \
         "diff <(awk '/^PINS/,/END PINS/' '$TTDEF' | grep -o 'PLACED ( [0-9]* [0-9]* )') <(awk '/^PINS/,/END PINS/' '$FP_TMP/tt.def' | grep -o 'PLACED ( [0-9]* [0-9]* )') && echo 'pins identical'"
@@ -307,12 +330,18 @@ PY
         "'$PNR' -j 1 -no-antenna -tt-def '$DIR/../bench/tt/tt_block_3x4_pgvdd.def' -droute -o '$FP_TMP/tt_sram34.def' '$FP_TMP/tt_sram.cells.v' > '$FP_TMP/tt_sram34.log' && grep -q '0 conflicts, 0 unconnected nets' '$FP_TMP/tt_sram34.log' && grep -c 'RM_IHPSG13_1P_.* \(FS\|S\) ;' '$FP_TMP/tt_sram34.def' | grep -qx 2 && grep 'RM_IHPSG13_1P_512x32.* \(N\|FN\) ;' '$FP_TMP/tt_sram34.def' | grep -q 'FIXED ( [0-9]* 514080 )' && echo 'top edge ok'"
     check "antenna repair (limits scaled to 0.2): diodes inserted, re-routed, none left" 0 "repaired" bash -c \
         "FASTPNR_ANTENNA_SCALE=0.2 '$PNR' -tt-def '$TTDEF' -droute -o '$FP_TMP/tt_ant.def' -netlist-out '$FP_TMP/tt_ant.v' '$FP_TMP/tt.cells.v' | grep -E 'Antenna .* [1-9][0-9]* diodes inserted \([1-9] re-routes\), 0 left' && grep -q sg13cmos5l_antennanp '$FP_TMP/tt_ant.v' && echo repaired"
+    check "fastpnr -cts -fix-hold: clock tree on the placement, hold met at the fast, typ and slow corners" 0 "hold met" bash -c \
+        "'$PNR' -tt-def '$TTDEF' -droute -sdc '$DIR/../bench/tt/tt.sdc' -fix-hold -cts -o '$FP_TMP/tt_holdpnr.def' '$FP_TMP/tt.cells.v' > '$FP_TMP/tt_holdpnr.log' && grep -q 'Hold repair [1-9]' '$FP_TMP/tt_holdpnr.log' && grep -q '0 conflicts, 0 unconnected nets' '$FP_TMP/tt_holdpnr.log' && test \$(grep -cE '^Timing .* hold [0-9]+ ps \(0 failing\)' '$FP_TMP/tt_holdpnr.log') = 3 && echo 'hold met'"
+    # a clock far too fast for the counter: timing-driven placement and setup repair must act
+    sed 's/^set period .*/set period 1.2/' "$DIR/../bench/tt/tt.sdc" > "$FP_TMP/tight.sdc"
+    check "fastpnr setup repair (tight clock): cells sized up and loads buffered, routed clean" 0 "setup repaired" bash -c \
+        "'$PNR' -tt-def '$TTDEF' -droute -sdc '$FP_TMP/tight.sdc' -cts -fix-hold -netlist-out '$FP_TMP/tt_setup.v' -o '$FP_TMP/tt_setup.def' '$FP_TMP/tt.cells.v' > '$FP_TMP/tt_setup.log'; grep -qE '^Setup repair .* [1-9][0-9]* cells sized up' '$FP_TMP/tt_setup.log' && grep -q '0 conflicts, 0 unconnected nets' '$FP_TMP/tt_setup.log' && echo 'setup repaired'"
     check "lsta -fix-hold: delay cells fix register hold without breaking setup" 0 "setup violations 0 -> 0" \
         "$LSTA" -q -corner fast -sdc "$DIR/sta/hold_uncertainty.sdc" -fix-hold -write "$FP_TMP/tt_hold.v" "$FP_TMP/tt.cells.v"
     check "hold-fixed netlist: every register endpoint meets hold" 0 "0 failing register endpoints" bash -c \
         "'$LSTA' -q -corner fast -sdc '$DIR/sta/hold_uncertainty.sdc' -endpoints '$FP_TMP/tt_hold.ep' '$FP_TMP/tt_hold.v' > /dev/null && echo \"\$(awk '\$2 == \"hold\" && \$1 ~ /\\// && \$7 < 0' '$FP_TMP/tt_hold.ep' | wc -l) failing register endpoints\""
     if command -v iverilog > /dev/null && command -v yosys > /dev/null; then
-        for n in tt.final tt_ant tt_hold; do
+        for n in tt.final tt_ant tt_hold tt_setup; do
             check "$n.v (fastpnr / lsta netlist) co-simulated against the RTL" 0 "PASS" \
                 env COSIM_NETLIST="$FP_TMP/$n.v" bash "$DIR/cosim.sh" "$BIN" "$DIR/../bench/tt/tt_um_fastasic_counter.v" 2000
         done

@@ -13,6 +13,8 @@ FastASIC follows the usual ASIC flow. Each step has its own document:
 
 Every command and option of the three programs and the scripts is in [COMMANDS.md](../COMMANDS.md).
 
+**How each component works, algorithm by algorithm** (methods, formulas, pseudocode, limits), from parsing to GDSII: [algorithms/](algorithms/README.md).
+
 ## The pipeline
 
 ```

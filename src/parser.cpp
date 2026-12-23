@@ -105,9 +105,6 @@ void VerilogParser::rejectUnsupportedKeyword(const Token& token) const {
     if (token.type == TokenType::IDENTIFIER && unsupported.count(token.value)) {
         errorAt(token, "'" + token.value + "' is not supported yet");
     }
-    if (token.type == TokenType::IDENTIFIER && token.value == "initial") {
-        errorAt(token, "'initial' blocks are not synthesizable (use a reset to give registers a start value)");
-    }
 }
 
 ExprPtr VerilogParser::makeExpr(ExprKind kind, const Token& at, std::vector<ExprPtr> operands) {
@@ -121,13 +118,33 @@ ExprPtr VerilogParser::makeExpr(ExprKind kind, const Token& at, std::vector<Expr
 // NAME = constant_expression
 void VerilogParser::parseParameterAssignment() {
     ExprPtr msb, lsb;
-    if (matchSymbol("[")) {   // parameter [7:0] NAME = ...
-        msb = parseExpression();
-        expectSymbol(":");
-        lsb = parseExpression();
-        expectSymbol("]");
+    bool is_signed = false;
+    if (isKeyword("integer")) {   // parameter integer NAME: a 32-bit signed value
+        advance();
+        is_signed = true;
+        auto num = [&](long long v) {
+            auto e = std::make_shared<Expr>();
+            e->kind = ExprKind::NUMBER;
+            e->line = peek().line;
+            for (int i = 0; i < 64; ++i) e->bits.push_back((v >> i) & 1);
+            while (e->bits.size() > 1 && !e->bits.back()) e->bits.pop_back();
+            return e;
+        };
+        msb = num(31);
+        lsb = num(0);
+    } else {
+        if (isKeyword("signed")) {   // parameter signed [7:0] NAME
+            advance();
+            is_signed = true;
+        }
+        if (matchSymbol("[")) {   // parameter [7:0] NAME = ...
+            msb = parseExpression();
+            expectSymbol(":");
+            lsb = parseExpression();
+            expectSymbol("]");
+        }
     }
-    if (peek().type == TokenType::IDENTIFIER && (peek().value == "integer" || peek().value == "signed")) {
+    if (peek().type == TokenType::IDENTIFIER && (peek().value == "real" || peek().value == "time" || peek().value == "realtime")) {
         errorAt(peek(), "typed parameters (" + peek().value + ") are not supported");
     }
     Token name = expect(TokenType::IDENTIFIER, "a parameter name");
@@ -138,6 +155,7 @@ void VerilogParser::parseParameterAssignment() {
     decl.line = name.line;
     decl.msb = msb;
     decl.lsb = lsb;
+    decl.is_signed = is_signed;
     module.params.push_back(decl);
 }
 
@@ -296,6 +314,28 @@ StmtPtr VerilogParser::parseProceduralAssign(bool allow_nonblocking) {
     return stmt;
 }
 
+// Renames the uses of block-local declarations inside a block (see parseStatement)
+static void renameExpr(const ExprPtr& e, const std::unordered_map<std::string, std::string>& m) {
+    if (!e) return;
+    if (e->kind != ExprKind::CALL && !e->name.empty()) {
+        auto it = m.find(e->name);
+        if (it != m.end()) e->name = it->second;
+    }
+    for (const auto& o : e->operands) renameExpr(o, m);
+    renameExpr(e->word, m);
+}
+
+void VerilogParser::renameLocals(Stmt& s, const std::unordered_map<std::string, std::string>& m) {
+    for (const ExprPtr* e : {&s.lhs, &s.rhs, &s.cond}) renameExpr(*e, m);
+    for (const auto& a : s.args) renameExpr(a, m);
+    for (const auto& st : s.stmts) if (st) renameLocals(*st, m);
+    for (const StmtPtr* st : {&s.then_stmt, &s.else_stmt, &s.init, &s.step, &s.body}) if (*st) renameLocals(**st, m);
+    for (auto& item : s.items) {
+        for (const auto& l : item.labels) renameExpr(l, m);
+        if (item.body) renameLocals(*item.body, m);
+    }
+}
+
 StmtPtr VerilogParser::parseStatement() {
     Token t = peek();
     auto stmt = std::make_shared<Stmt>();
@@ -307,13 +347,32 @@ StmtPtr VerilogParser::parseStatement() {
 
     if (isKeyword("begin")) {
         advance();
-        if (matchSymbol(":")) expect(TokenType::IDENTIFIER, "a block name");
+        std::string label;
+        if (matchSymbol(":")) label = expect(TokenType::IDENTIFIER, "a block name").value;
         stmt->kind = StmtKind::BLOCK;
+        // Declarations at the top of a block (Verilog-2001 named blocks): each becomes a module
+        // reg named <block>.<name>, so the same name in two blocks cannot clash, and its uses
+        // in the block are renamed to it
+        std::unordered_map<std::string, std::string> locals;
+        while (isKeyword("reg") || isKeyword("integer")) {
+            size_t before = module.nets.size();
+            parseRegDeclaration(isKeyword("integer"));
+            std::string scope = (label.empty() ? "blk" + std::to_string(stmt->line) : label) + ".";
+            for (size_t k = before; k < module.nets.size(); ++k) {
+                std::string full = scope + module.nets[k].name;
+                for (size_t q = 0; q < before; ++q)
+                    if (module.nets[q].name == full) full = scope + std::to_string(module.nets[k].line) + "." + module.nets[k].name;
+                locals[module.nets[k].name] = full;
+                module.nets[k].name = full;
+                module.nets[k].block_local = true;
+            }
+        }
         while (!isKeyword("end")) {
             if (peek().type == TokenType::END_OF_FILE) errorAt(peek(), "missing 'end'");
             stmt->stmts.push_back(parseStatement());
         }
         advance();
+        if (!locals.empty()) renameLocals(*stmt, locals);
         return stmt;
     }
     if (isKeyword("if")) {
@@ -500,6 +559,10 @@ ExprPtr VerilogParser::parsePrimary() {
             auto inner_first = parseExpression();
             if (matchSymbol(":")) {
                 node = makeExpr(ExprKind::PART_SELECT, t, {inner_first, parseExpression()});
+            } else if (isSymbol(peek(), "+:") || isSymbol(peek(), "-:")) {   // mem[word][base +: w]
+                std::string op = advance().value;
+                node = makeExpr(ExprKind::INDEXED_PART_SELECT, t, {inner_first, parseExpression()});
+                node->op = op;
             } else {
                 node = makeExpr(ExprKind::BIT_SELECT, t, {inner_first});
             }
@@ -682,6 +745,14 @@ void VerilogParser::parseModuleItem() {
         parseRegDeclaration(t.value == "integer");
     } else if (isKeyword("always")) {
         parseAlways();
+    } else if (isKeyword("initial")) {
+        // ROM contents, or FPGA power-up values: the elaborator decides which
+        AlwaysBlock block;
+        block.line = advance().line;
+        block.star = true;
+        block.initial = true;
+        block.body = parseStatement();
+        module.always.push_back(std::move(block));
     } else if (isKeyword("function") || isKeyword("task")) {
         parseFunction(t.value == "task");
     } else if (isKeyword("genvar")) {

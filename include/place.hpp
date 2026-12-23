@@ -15,6 +15,11 @@ struct PlaceOptions {
     bool detailed = true;
     bool global_only = false;      // stop after global placement: cells get unlegalised positions (macro planning)
     int detailed_passes = 6;
+    // per netlist net, a multiplier on the net's pull (timing-driven placement); empty = all 1
+    std::vector<double> net_weight;
+    // per netlist instance, how much area the cell counts for when spreading (congestion-driven
+    // placement: cells in congested regions are inflated so the region empties); empty = all 1
+    std::vector<double> cell_inflation;
 };
 
 struct PlaceResult {

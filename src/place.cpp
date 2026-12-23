@@ -59,9 +59,11 @@ struct Pin {
 struct Model {
     std::vector<int> comp;          // movable cell -> Floorplan component
     std::vector<double> w, h;       // cell size
+    std::vector<double> area;       // w * h times the cell's inflation (what spreading counts)
     std::vector<double> x, y;       // cell centre
     std::vector<char> flip;         // FS row: pin y offsets mirrored
     std::vector<std::vector<Pin>> nets;
+    std::vector<double> weight;     // per net, timing weight (1 = plain wirelength)
     std::vector<std::vector<int>> cell_nets;
     double pinX(const Pin& p) const { return p.cell < 0 ? p.px : x[p.cell] - w[p.cell] / 2 + p.px; }
     double pinY(const Pin& p) const {
@@ -87,7 +89,7 @@ struct Model {
     }
 };
 
-Model buildModel(const Floorplan& fp, const CellNetlist& nl, PinOffsets& offsets) {
+Model buildModel(const Floorplan& fp, const CellNetlist& nl, PinOffsets& offsets, const std::vector<double>& net_weight, const std::vector<double>& inflation) {
     Model m;
     std::vector<int> movable(fp.components.size(), -1);
     for (size_t i = 0; i < fp.components.size(); ++i) {
@@ -97,6 +99,8 @@ Model buildModel(const Floorplan& fp, const CellNetlist& nl, PinOffsets& offsets
         m.comp.push_back(static_cast<int>(i));
         m.w.push_back(static_cast<double>(c.macro->width));
         m.h.push_back(static_cast<double>(c.macro->height));
+        double inflate = c.instance >= 0 && static_cast<size_t>(c.instance) < inflation.size() ? inflation[c.instance] : 1.0;
+        m.area.push_back(m.w.back() * m.h.back() * inflate);
     }
     size_t n = m.comp.size();
     m.x.assign(n, 0);
@@ -126,7 +130,8 @@ Model buildModel(const Floorplan& fp, const CellNetlist& nl, PinOffsets& offsets
         if (net < 2) continue;
         by_net[net].push_back({-1, p.x + (p.shape.x0 + p.shape.x1) / 2.0, p.y + (p.shape.y0 + p.shape.y1) / 2.0});
     }
-    for (auto& pins : by_net) {
+    for (size_t ni = 0; ni < by_net.size(); ++ni) {
+        auto& pins = by_net[ni];
         if (pins.size() < 2) continue;
         bool any_movable = false;
         for (const Pin& p : pins) any_movable |= p.cell >= 0;
@@ -136,6 +141,7 @@ Model buildModel(const Floorplan& fp, const CellNetlist& nl, PinOffsets& offsets
             if (p.cell >= 0 && (m.cell_nets[p.cell].empty() || m.cell_nets[p.cell].back() != id)) m.cell_nets[p.cell].push_back(id);
         }
         m.nets.push_back(std::move(pins));
+        m.weight.push_back(ni < net_weight.size() ? net_weight[ni] : 1.0);
     }
     return m;
 }
@@ -154,7 +160,8 @@ void solveAxis(Model& m, bool xaxis, const std::vector<double>& anchor, const st
     std::vector<Edge> edges;
     edges.reserve(m.nets.size() * 4);
     std::vector<double> pos;
-    for (const auto& pins : m.nets) {
+    for (size_t ni = 0; ni < m.nets.size(); ++ni) {
+        const auto& pins = m.nets[ni];
         size_t P = pins.size();
         if (P < 2 || static_cast<int>(P) > max_degree) continue;
         pos.resize(P);
@@ -165,7 +172,7 @@ void solveAxis(Model& m, bool xaxis, const std::vector<double>& anchor, const st
             if (pos[k] > pos[hi]) hi = k;
         }
         if (lo == hi) hi = lo == 0 ? 1 : 0;
-        double base = 2.0 / (P - 1);
+        double base = 2.0 / (P - 1) * m.weight[ni];
         auto add = [&](size_t a, size_t c) {
             const Pin& pa = pins[a];
             const Pin& pc = pins[c];
@@ -254,7 +261,7 @@ class Spreader {
 public:
     Spreader(const Floorplan& fp, const Model& m, double density, double per_bin) : fp(fp), m(m) {
         double area = 0;
-        for (size_t i = 0; i < m.comp.size(); ++i) area += m.w[i] * m.h[i];
+        for (size_t i = 0; i < m.comp.size(); ++i) area += m.area[i];
         double avg = m.comp.empty() ? 1 : area / m.comp.size();
         double core_w = static_cast<double>(fp.core.width()), core_h = static_cast<double>(fp.core.height());
         // About 8 cells per bin, bins at least two rows tall
@@ -285,7 +292,7 @@ public:
         for (size_t i = 0; i < x.size(); ++i) {
             int b = idx(binX(x[i]), binY(y[i]));
             bin_of[i] = b;
-            area[b] += m.w[i] * m.h[i];
+            area[b] += m.area[i];
         }
         std::vector<double> asum = prefix(area);
         auto A = [&](const Box& r) { return sum(asum, r); };
@@ -378,12 +385,12 @@ private:
         std::vector<double>& key = cut_x ? x : y;
         std::sort(cells.begin(), cells.end(), [&](int p, int q) { return key[p] < key[q]; });
         double total = 0;
-        for (int c : cells) total += m.w[c] * m.h[c];
+        for (int c : cells) total += m.area[c];
         double target = total * ca / (ca + cb);
         size_t split = 0;
         double acc = 0;
         while (split < cells.size()) {
-            double next = acc + m.w[cells[split]] * m.h[cells[split]];
+            double next = acc + m.area[cells[split]];
             if (std::fabs(next - target) > std::fabs(acc - target)) break;
             acc = next;
             split++;
@@ -505,7 +512,7 @@ double placementHpwl(const Floorplan& fp, const CellNetlist& nl, const Lef& lef)
 PlaceResult placeDesign(Floorplan& fp, const CellNetlist& nl, const Lef& lef, const PlaceOptions& opt) {
     PlaceResult res;
     PinOffsets offsets;
-    Model m = buildModel(fp, nl, offsets);
+    Model m = buildModel(fp, nl, offsets, opt.net_weight, opt.cell_inflation);
     size_t n = m.comp.size();
     if (n == 0) return res;
     const double sw = fp.site->width, sh = fp.site->height;
@@ -688,7 +695,7 @@ PlaceResult placeDesign(Floorplan& fp, const CellNetlist& nl, const Lef& lef, co
         };
         auto cost = [&]() {
             double t = 0;
-            for (int nn : touched) t += m.netHpwl(nn);
+            for (int nn : touched) t += m.weight[nn] * m.netHpwl(nn);
             return t;
         };
         auto indexIn = [&](const Segment& s, int c) {

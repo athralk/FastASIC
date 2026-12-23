@@ -47,6 +47,8 @@ struct EndpointSlack {
     bool max = true;
     Edge edge = RISE;
     double arrival = 0, required = 0, slack = 0;
+    int inst = -1;     // the capturing instance (-1: an output port)
+    int launch = -1;   // the instance whose clock launched the worst path here (-1: an input port)
 };
 
 struct TimingResult {
@@ -61,7 +63,14 @@ struct TimingResult {
     double clock_skew = 0;                 // max - min clock arrival over registers
     std::vector<TimingPath> setup_paths, hold_paths;   // worst first
     std::vector<EndpointSlack> endpoints;  // every checked endpoint and edge
+    // TimerOptions::net_slack: per netlist net, the worst setup slack of an endpoint whose worst
+    // path runs through it (+inf for nets on no such path); used to weight nets in placement and routing
+    std::vector<double> net_setup_slack;
     std::vector<std::string> warnings;
+    // timing exceptions (set_false_path, set_multicycle_path, set_disable_timing): endpoint checks
+    // that no longer exist (every path to them excluded) or got more slack, against timing without them
+    int exception_removed = 0, exception_relaxed = 0;
+    std::vector<std::string> exception_notes;
     double ms_build = 0, ms_analyze = 0;
 };
 
@@ -70,6 +79,7 @@ struct SpefData;
 struct TimerOptions {
     int paths = 1;                // worst paths to trace per analysis
     const SpefData* spef = nullptr; // optional post-route RC parasitics (wire C + Elmore wire delay)
+    bool net_slack = false;       // fill TimingResult::net_setup_slack
 };
 
 TimingResult analyzeNetlistTiming(const CellNetlist& netlist, const Library& lib, const Sdc& sdc,

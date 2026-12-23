@@ -21,6 +21,7 @@ class VerilogLexer {
     char peek(size_t ahead = 0) const;
     char advance();
     void skipWhitespaceAndComments();
+    bool attributeAhead() const;
     void skipDirective();
     Token lexNumber();
     Token lexString();

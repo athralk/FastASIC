@@ -44,10 +44,28 @@ void VerilogLexer::skipWhitespaceAndComments() {
                 advance();
             }
             advance(); advance();
+        } else if (c == '(' && peek(1) == '*' && attributeAhead()) {
+            // (* name = value, ... *): an attribute for other tools (Vivado's max_fanout,
+            // ram_style, IOB...). It has no meaning for synthesis here, so it is skipped
+            size_t start_line = line;
+            advance(); advance();
+            while (!(peek() == '*' && peek(1) == ')')) {
+                if (pos >= src.size()) throw std::runtime_error("line " + std::to_string(start_line) + ": unterminated (* attribute *)");
+                advance();
+            }
+            advance(); advance();
         } else {
             break;
         }
     }
+}
+
+// "(*" opens an attribute unless it is the "(*)" of @(*): an attribute has a name after "(*"
+bool VerilogLexer::attributeAhead() const {
+    size_t k = 2;
+    while (std::isspace(static_cast<unsigned char>(peek(k)))) ++k;
+    char n = peek(k);
+    return std::isalpha(static_cast<unsigned char>(n)) || n == '_';
 }
 
 // `timescale and friends only matter to simulators, so they are skipped. `define, `ifdef and

@@ -242,9 +242,14 @@ class Interp {
             out << std::setprecision(std::numeric_limits<double>::max_digits10) << exprValue(e, i);
             return out.str();
         }
-        if (c == "get_ports" || c == "get_clocks" || c == "get_pins" || c == "get_nets" || c == "get_cells") {
-            return joinList(flags(1));
+        if (c == "get_ports" || c == "get_clocks") return joinList(flags(1));
+        if (c == "get_pins" || c == "get_nets" || c == "get_cells") {
+            const std::string tag = c == "get_pins" ? "@pin:" : c == "get_nets" ? "@net:" : "@cell:";
+            std::vector<std::string> items;
+            for (const auto& item : flags(1)) items.push_back(item.rfind("@", 0) == 0 ? item : tag + item);
+            return joinList(items);
         }
+        if (c == "all_registers") return "@registers";
         if (c == "all_inputs") return has("-no_clocks") ? "@inputs_no_clocks" : "@inputs";
         if (c == "all_outputs") return "@outputs";
         if (c == "all_clocks") {
@@ -377,6 +382,79 @@ class Interp {
             v.value = num(pos[0]) * (c == "set_load" ? cap_scale : time_scale);
             v.ports = listOf({pos.begin() + 1, pos.end()});
             (c == "set_load" ? sdc.loads : sdc.input_transitions).push_back(v);
+            return "";
+        }
+        if (c == "set_false_path" || c == "set_multicycle_path") {
+            SdcException ex;
+            ex.false_path = c == "set_false_path";
+            for (const auto& x : w) {   // as written: object tags back as get_* commands
+                std::string t = x;
+                for (const auto& [tag, cmd] : {std::pair<std::string, std::string>{"@pin:", "get_pins "}, {"@cell:", "get_cells "}, {"@net:", "get_nets "}}) {
+                    size_t at;
+                    while ((at = t.find(tag)) != std::string::npos) {
+                        size_t end = t.find(' ', at);
+                        if (end == std::string::npos) end = t.size();
+                        t = t.substr(0, at) + "[" + cmd + t.substr(at + tag.size(), end - at - tag.size()) + "]" + t.substr(end);
+                    }
+                }
+                ex.text += (ex.text.empty() ? "" : " ") + t;
+            }
+            int throughs = 0;
+            for (size_t k = 1; k < w.size(); ++k) {
+                const std::string& f = w[k];
+                auto value = [&]() {
+                    if (k + 1 >= w.size()) error(c + " " + f + " needs a value");
+                    return listOf({w[++k]});
+                };
+                if (f == "-setup") { ex.setup = true; ex.hold = false; }
+                else if (f == "-hold") { ex.hold = true; ex.setup = false; }
+                else if (f == "-from") for (auto& x : value()) ex.from.push_back(x);
+                else if (f == "-to") for (auto& x : value()) ex.to.push_back(x);
+                else if (f == "-through") { throughs++; for (auto& x : value()) ex.through.push_back(x); }
+                else if (f == "-rise_from" || f == "-fall_from" || f == "-rise_to" || f == "-fall_to" || f == "-rise_through" ||
+                         f == "-fall_through" || f == "-start" || f == "-end" || f == "-reset_path" || f == "-comment") {
+                    sdc.warnings.push_back("unsupported option " + f + " on " + c + ": command ignored");
+                    return "";
+                } else if (!f.empty() && f[0] == '-' && !std::isdigit(static_cast<unsigned char>(f[1]))) {
+                    sdc.warnings.push_back("unknown option " + f + " on " + c + ": command ignored");
+                    return "";
+                } else if (!ex.false_path) {
+                    ex.multiplier = static_cast<int>(num(f));
+                } else {
+                    error(c + ": unexpected argument " + f);
+                }
+            }
+            // A sequence of -through lists (through A, then through B) is not supported: treating
+            // them as one set would hide paths that are real, so the command is refused
+            if (throughs > 1) {
+                sdc.warnings.push_back(c + " with several -through options is not supported: command ignored");
+                return "";
+            }
+            if (!ex.false_path) {
+                if (ex.multiplier < 1) error("set_multicycle_path needs a multiplier of at least 1");
+                if (!ex.through.empty()) {
+                    sdc.warnings.push_back("set_multicycle_path -through is not supported: command ignored");
+                    return "";
+                }
+                if (!ex.setup && !ex.hold) ex.setup = true;
+                if (ex.setup && ex.hold) ex.hold = false;   // no flag: -setup (the hold check follows it)
+            }
+            if (ex.from.empty() && ex.through.empty() && ex.to.empty()) error(c + " needs -from, -through or -to");
+            sdc.exceptions.push_back(ex);
+            return "";
+        }
+        if (c == "set_disable_timing") {
+            SdcDisable d;
+            d.from_pin = option("-from");
+            d.to_pin = option("-to");
+            d.cells = listOf(positional({"-from", "-to"}));
+            if (d.cells.empty()) error("set_disable_timing needs cells");
+            for (const auto& x : d.cells)
+                if (x.rfind("@pin:", 0) == 0 || x.rfind("@net:", 0) == 0) {
+                    sdc.warnings.push_back("set_disable_timing on pins or nets is not supported (use cells): command ignored");
+                    return "";
+                }
+            sdc.disables.push_back(d);
             return "";
         }
         if (c == "set_driving_cell") {

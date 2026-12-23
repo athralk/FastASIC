@@ -69,6 +69,7 @@ struct Net {
     std::vector<int> cells;   // distinct pin gcells
     int bx0, by0, bx1, by1;   // bounding box in gcells
     std::vector<int> edges;   // routed 2D edges
+    double crit = 0;          // timing criticality, 0..1
 };
 
 } // namespace
@@ -101,6 +102,8 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
     res.gx = G.gx;
     res.gy = G.gy;
     res.gcell = G.g;
+    res.origin_x = G.ox;
+    res.origin_y = G.oy;
     const int NE = G.nh() + G.nv();
     const int NL = static_cast<int>(layers.size());
 
@@ -243,6 +246,7 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
         if (by_net[n].size() < 2) continue;
         Net net;
         net.netlist_net = static_cast<int>(n);
+        if (n < opt.net_criticality.size()) net.crit = std::clamp(opt.net_criticality[n], 0.0, 1.0);
         net.pins = by_net[n];
         for (const PinNode& p : net.pins) net.cells.push_back(p.cell);
         std::sort(net.cells.begin(), net.cells.end());
@@ -260,9 +264,12 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
         nets.push_back(std::move(net));
     }
     res.routed_nets = static_cast<int>(nets.size());
+    for (const Net& n : nets) res.critical_nets += n.crit > 0;
     std::vector<int> order(nets.size());
     std::iota(order.begin(), order.end(), 0);
+    // critical nets first (the most critical first), then short nets before long ones
     std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (nets[a].crit != nets[b].crit) return nets[a].crit > nets[b].crit;
         int ha = (nets[a].bx1 - nets[a].bx0) + (nets[a].by1 - nets[a].by0), hb = (nets[b].bx1 - nets[b].bx0) + (nets[b].by1 - nets[b].by0);
         return ha != hb ? ha < hb : a < b;
     });
@@ -271,10 +278,11 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
     std::vector<int> use(NE, 0);
     std::vector<double> hist(NE, 0);
     double pres = 0.5;
+    double cur_crit = 0;   // criticality of the net being routed
     auto edgeCost = [&](int e) {
         double over = use[e] + 1 - cap2[e];
         double p = over > 0 ? 1 + pres * over : 1;
-        return (1 + hist[e]) * p;
+        return (1 + hist[e]) * p + cur_crit * opt.critical_length;
     };
     // tree membership, stamped per net
     std::vector<int> in_tree(static_cast<size_t>(G.gx) * G.gy, -1);
@@ -338,6 +346,7 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
     };
     std::vector<int> path, path2;
     auto patternRoute = [&](Net& net) {
+        cur_crit = net.crit;
         tree_stamp++;
         tree.clear();
         std::vector<int> pins = primOrder(net);
@@ -422,6 +431,7 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
         net.edges.clear();
     };
     auto mazeRoute = [&](Net& net, int margin) {
+        cur_crit = net.crit;
         tree_stamp++;
         tree.clear();
         std::vector<int> pins = primOrder(net);
@@ -446,6 +456,7 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
     };
     long best = totalOverflow();
     int stall = 0;
+    std::vector<long> history{best};
     const bool trace = std::getenv("FASTPNR_TRACE") != nullptr;
     if (trace) fprintf(stderr, "gr pattern overflow %ld\n", best);
     progress::log("global routing: %d x %d gcells, %d nets; pattern pass overflow %ld", G.gx, G.gy, res.routed_nets, best);
@@ -475,8 +486,34 @@ GrouteResult globalRoute(const Floorplan& fp, const CellNetlist& nl, const Lef& 
         progress::log("global routing: round %d/%d, %zu nets rerouted, overflow %ld", it, opt.max_iterations, victims.size(), o);
         if (o < best) { best = o; stall = 0; }
         else if (++stall >= 10) break;
+        history.push_back(o);
+        if (opt.slow_window > 0 && static_cast<int>(history.size()) > opt.slow_window) {
+            long before = history[history.size() - 1 - opt.slow_window];
+            // stop when the overflow has (nearly) stopped falling, or when at its recent rate it cannot
+            // reach zero in the rounds left
+            double rate = static_cast<double>(before - o) / opt.slow_window;
+            bool stalled = before > 0 && static_cast<double>(before - o) < opt.slow_gain * static_cast<double>(before);
+            bool hopeless = rate > 0 && static_cast<double>(o) / rate > static_cast<double>(opt.max_iterations - it);
+            // only for a large overflow: a small one clears unevenly, and detailed routing absorbs the rest
+            bool significant = static_cast<double>(o) > 0.002 * NE;
+            if (significant && (stalled || hopeless)) {
+                res.stopped_slow = true;
+                progress::log("global routing: overflow fell %ld in the last %d rounds (%ld left); %s; stopping", before - o, opt.slow_window, o,
+                              stalled ? "it has stopped falling" : "at that rate it cannot reach zero in the rounds left");
+                break;
+            }
+        }
     }
     res.overflow_2d = totalOverflow();
+    res.gcell_congestion.assign(static_cast<size_t>(G.gx) * G.gy, 0.0f);
+    for (int e = 0; e < NE; ++e) {
+        float r = cap2[e] > 0 ? static_cast<float>(use[e]) / cap2[e] : (use[e] > 0 ? 4.0f : 0.0f);
+        int a, b;
+        if (G.horizontal(e)) { int y = e / (G.gx - 1), x = e % (G.gx - 1); a = G.id(x, y); b = G.id(x + 1, y); }
+        else { int q = e - G.nh(); int y = q / G.gx, x = q % G.gx; a = G.id(x, y); b = G.id(x, y + 1); }
+        res.gcell_congestion[a] = std::max(res.gcell_congestion[a], r);
+        res.gcell_congestion[b] = std::max(res.gcell_congestion[b], r);
+    }
     res.ms_negotiation = msSince(t2);
     progress::log("global routing: assigning layers (overflow %ld after %d rounds)", res.overflow_2d, res.iterations);
 

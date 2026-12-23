@@ -18,6 +18,7 @@ using NodePtr = std::shared_ptr<GateNode>;
 using Bits = std::vector<NodePtr>;   // one node per bit, index 0 = least significant bit
 
 constexpr long long kMaxWidth = 1 << 16;
+constexpr long long kMaxMemoryBits = 1LL << 24;   // 16 Mbit
 
 std::string lowercase(std::string s) {
     for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -36,6 +37,7 @@ struct Signal {
     bool is_vector = false;
     bool is_reg = false;                  // a reg (kind REG) or an output reg
     bool is_signed = false;
+    bool block_local = false;             // a named block's own variable: read only inside it
     long long msb = 0, lsb = 0;
     bool is_memory = false;               // reg [msb:lsb] name [first:last]
     long long first = 0, last = 0;
@@ -563,12 +565,13 @@ class Elaborator {
         return value;
     }
 
-    ExprPtr constantLiteral(const Expr& e, long long declared_width = 0) {
+    // declared_signed: a parameter declared signed (or integer) is signed whatever its value's type
+    ExprPtr constantLiteral(const Expr& e, long long declared_width = 0, bool declared_signed = false) {
         if (!isConstant(e)) errorAt(e.line, "parameter value must be a constant expression");
         auto lit = std::make_shared<Expr>();
         lit->kind = ExprKind::NUMBER;
         lit->line = e.line;
-        lit->is_signed = !declared_width && isSigned(e);
+        lit->is_signed = declared_signed || (!declared_width && isSigned(e));
         Bits v = evaluate(e, std::max(declared_width, selfWidth(e)));
         v.resize(declared_width ? declared_width : v.size());
         for (const auto& bit : v) lit->bits.push_back(isConst(bit, true));
@@ -706,6 +709,7 @@ class Elaborator {
     struct Candidate {
         long long value;      // index value that selects it
         long long position;   // first bit position in the signal
+        long long b_from = 0, b_to = -1;   // a write writes only element bits b_from..b_to (b_to < 0: all)
     };
 
     // Candidates for an index into a vector (one bit each) or a memory (one word each)
@@ -1062,7 +1066,23 @@ class Elaborator {
             return multiply(evaluateT(lhs, width, sx), evaluateT(rhs, width, sx), width);
         }
         if (op == "/" || op == "%") {
-            if (!isConstant(e)) errorAt(e.line, "'" + op + "' is only supported between constants (no divider yet)");
+            if (!isConstant(e) && isConstant(rhs) && !sx) {
+                // unsigned a / 2^k is a right shift, a % 2^k the low k bits
+                long long d = evalConst(rhs);
+                if (d > 0 && (d & (d - 1)) == 0) {
+                    int k = 0;
+                    while ((1LL << k) < d) ++k;
+                    Bits a = evaluateT(lhs, width, sx);
+                    Bits out(static_cast<size_t>(width), constant(false));
+                    for (long long i = 0; i < width; ++i) {
+                        if (op == "/") out[i] = i + k < width ? a[i + k] : constant(false);
+                        else out[i] = i < k ? a[i] : constant(false);
+                    }
+                    return out;
+                }
+            }
+            if (!isConstant(e))
+                errorAt(e.line, "'" + op + "' is only supported between constants, or unsigned by a power of two (no divider yet)");
             return divideConstant(e, width, sx);
         }
         if (op == "<<" || op == ">>" || op == "<<<" || op == ">>>") {
@@ -1218,7 +1238,7 @@ class Elaborator {
         }
         for (const auto& p : body.params) {   // generate-local parameters are constants of this scope
             long long width = p.msb ? declWidth(subst(p.msb, sb), subst(p.lsb, sb), p.line) : 0;
-            sb.consts[p.name] = constantLiteral(*subst(p.value, sb), width);
+            sb.consts[p.name] = constantLiteral(*subst(p.value, sb), width, p.is_signed);
         }
         for (const auto& n : body.nets) {
             NetDecl d = n;
@@ -1316,7 +1336,12 @@ class Elaborator {
             auto it = param_values.find(p.name);
             long long width = p.msb ? declWidth(p.msb, p.lsb, p.line) : 0;
             params[p.name] = it != param_values.end() && !p.is_local
-                                 ? it->second(width) : constantLiteral(*p.value, width);
+                                 ? it->second(width) : constantLiteral(*p.value, width, p.is_signed);
+            if (p.is_signed && !params[p.name]->is_signed) {   // an override takes the declared type
+                auto lit = std::make_shared<Expr>(*params[p.name]);
+                lit->is_signed = true;
+                params[p.name] = lit;
+            }
         }
     }
 
@@ -1380,6 +1405,7 @@ class Elaborator {
             sig.kind = decl.kind;
             sig.is_reg = decl.kind == NetKind::REG || decl.is_reg;
             sig.is_signed = decl.is_signed;
+            sig.block_local = decl.block_local;
             sig.is_vector = decl.msb != nullptr;
             if (sig.is_vector) {
                 sig.msb = requireConst(*decl.msb, "range of '" + decl.name + "' must be constant");
@@ -1392,7 +1418,10 @@ class Elaborator {
                 sig.first = requireConst(*decl.first, "memory range of '" + decl.name + "' must be constant");
                 sig.last = requireConst(*decl.last, "memory range of '" + decl.name + "' must be constant");
                 words = (sig.first <= sig.last ? sig.last - sig.first : sig.first - sig.last) + 1;
-                checkedWidth(words * width, decl.line);
+                // a memory's size has its own limit (expressions stay within kMaxWidth)
+                if (words * width > kMaxMemoryBits)
+                    errorAt(decl.line, "memory '" + decl.name + "' has " + std::to_string(words * width) + " bits, more than the " +
+                                           std::to_string(kMaxMemoryBits) + " supported");
             }
 
             auto it = signals.find(decl.name);
@@ -1578,6 +1607,31 @@ class Elaborator {
             t.index = evaluateSelf(*e.operands[0]);
             t.elem_width = 1;
             t.width = 1;
+            out.push_back(t);
+            return;
+        }
+        if (e.kind == ExprKind::INDEXED_PART_SELECT && !isConstant(*e.operands[0])) {
+            // x[base +: w] = v with a variable base: one candidate per base whose whole window is
+            // inside the declared range (a base hanging off the edge writes nothing)
+            if (dynamic_word) errorAt(e.line, "a variable word index and a variable part select together are not supported");
+            long long w = indexedWidth(e);
+            bool up = e.op == "+:";
+            long long lo_i = std::min(sig.msb, sig.lsb), hi_i = std::max(sig.msb, sig.lsb);
+            bool descending = sig.msb >= sig.lsb;
+            // windows partly outside the range write only their bits inside it
+            for (long long v = up ? lo_i - w + 1 : lo_i; v <= (up ? hi_i : hi_i + w - 1); ++v) {
+                long long low = up ? v : v - w + 1;   // lowest index in the window
+                // element bit b sits at index low + b (descending) or low + w - 1 - b (ascending)
+                long long b_from = descending ? std::max(0LL, lo_i - low) : std::max(0LL, low + w - 1 - hi_i);
+                long long b_to = descending ? std::min(w - 1, hi_i - low) : std::min(w - 1, low + w - 1 - lo_i);
+                if (b_from > b_to) continue;
+                long long index = descending ? low + b_from : low + w - 1 - b_from;
+                long long p = sig.position(index) - b_from;   // where element bit 0 would sit
+                t.cands.push_back({v, word_base + p, b_from, b_to});
+            }
+            t.index = evaluateSelf(*e.operands[0]);
+            t.elem_width = w;
+            t.width = w;
             out.push_back(t);
             return;
         }
@@ -1813,6 +1867,7 @@ class Elaborator {
                     NodePtr hit = equalsConstant(t.index, c.value);
                     if (isConst(hit, false)) continue;
                     for (long long b = 0; b < t.elem_width; ++b) {
+                        if (c.b_to >= 0 && (b < c.b_from || b > c.b_to)) continue;
                         long long p = c.position + t.inner_offset + b;
                         bits[p] = muxBit(hit, value[next_bit + b], bits[p]);
                         touched.insert(p);
@@ -2036,7 +2091,10 @@ class Elaborator {
             for (const auto& [name, bits] : env.blocking) {
                 Signal& sig = signals.at(name);
                 for (long long p : env.touched[name]) {
-                    if (!bits[p]) {
+                    // a block's own variable left unassigned on some path: its value after the
+                    // block is never read, so no latch is needed
+                    NodePtr driver = bits[p] ? bits[p] : sig.block_local ? constant(false) : nullptr;
+                    if (!driver) {
                         errorAt(ab.line, "latch inferred: '" + sig.bits[p]->name +
                                          "' is not assigned on every path through this always block");
                     }
@@ -2044,7 +2102,7 @@ class Elaborator {
                     if (!target->inputs.empty() || target->type == GateType::INPUT) {
                         errorAt(ab.line, "'" + target->name + "' is driven by more than one always block");
                     }
-                    target->addFanin(bits[p]);
+                    target->addFanin(driver);
                 }
             }
             return;
@@ -2153,7 +2211,28 @@ class Elaborator {
     }
 
     void elaborateAlwaysBlocks() {
-        for (const auto& ab : module.always) elaborateAlways(ab);
+        // initial blocks: one whose targets nothing else writes is a constant (a ROM table, say)
+        // and is elaborated like a combinational block; one setting registers that are written
+        // elsewhere only gives FPGA power-up values, which an ASIC register does not have
+        std::unordered_set<std::string> written;
+        for (const auto& ab : module.always)
+            if (!ab.initial) assignedOutsideForHeaders(ab.body.get(), written);
+        for (const auto& a : module.assigns) assignedNames(*a.lhs, written);
+        for (const auto& ab : module.always) {
+            if (!ab.initial) { elaborateAlways(ab); continue; }
+            std::unordered_set<std::string> targets;
+            assignedOutsideForHeaders(ab.body.get(), targets);
+            std::vector<std::string> elsewhere;
+            for (const auto& t : targets) if (written.count(t)) elsewhere.push_back(t);
+            std::sort(elsewhere.begin(), elsewhere.end());
+            if (elsewhere.empty()) { elaborateAlways(ab); continue; }
+            if (elsewhere.size() != targets.size())
+                errorAt(ab.line, "initial block sets both constants and registers written elsewhere; split it");
+            std::string names;
+            for (const auto& t : elsewhere) names += (names.empty() ? "" : ", ") + t;
+            sh.notes.push_back("line " + std::to_string(ab.line) + context() + ": initial values of " + names +
+                               " ignored (an ASIC register has no power-up value; use a reset)");
+        }
     }
 
     void connectAssigns() {

@@ -10,12 +10,16 @@
 #include "liberty.hpp"
 #include "sdc.hpp"
 #include "timer.hpp"
+#include <functional>
 #include <string>
 
 struct HoldFixOptions {
     std::string delay_cell = "sg13cmos5l_dlygate4sd3_1";
     double margin_ps = 0;        // hold slack to reach (LibreLane's PL_RESIZER_HOLD_SLACK_MARGIN)
     int max_rounds = 10;
+    // Setup is judged by this timer when given (for example the slow corner, where setup is
+    // tightest), instead of the corner the hold check runs at
+    std::function<TimingResult(const CellNetlist&)> setup_timer;
 };
 
 struct HoldFixReport {

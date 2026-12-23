@@ -11,6 +11,11 @@
 // set_input_transition, global set_timing_derate; object queries get_ports, get_clocks, all_inputs [-no_clocks],
 // all_outputs, all_clocks; Tcl `set` variables with $name substitution and [expr ...].
 // Object lists are kept as name patterns (glob * ?) and matched against the netlist later.
+// get_pins / get_cells / get_nets patterns are tagged "@pin:", "@cell:", "@net:"; all_registers
+// is "@registers"; bare patterns are ports.
+//
+// Timing exceptions: set_false_path [-setup|-hold] [-from L] [-through L] [-to L],
+// set_multicycle_path N [-setup|-hold] [-from L] [-to L], set_disable_timing L [-from pin -to pin].
 
 struct SdcClock {
     std::string name;
@@ -55,12 +60,27 @@ struct TimingDerates {
     }
 };
 
+struct SdcException {
+    bool false_path = true;                   // else a multicycle path
+    int multiplier = 1;                       // set_multicycle_path N
+    bool setup = true, hold = true;           // -setup / -hold restrict it to one analysis
+    std::vector<std::string> from, through, to;
+    std::string text;                         // the command, for reports
+};
+
+struct SdcDisable {
+    std::vector<std::string> cells;           // instance patterns ("@cell:..." or bare names)
+    std::string from_pin, to_pin;             // empty: every arc of the cell
+};
+
 struct Sdc {
     TimingDerates derates;
     std::vector<SdcClock> clocks;
     std::vector<SdcPortDelay> input_delays, output_delays;
     std::vector<SdcPortValue> loads, input_transitions;
     std::vector<SdcDrivingCell> driving_cells;
+    std::vector<SdcException> exceptions;
+    std::vector<SdcDisable> disables;
     std::vector<std::string> warnings;        // commands that were ignored
 };
 
