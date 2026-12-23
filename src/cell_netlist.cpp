@@ -617,7 +617,7 @@ GateForest cellNetlistToForest(const CellNetlist& nl) {
         else {
             const auto& inst = nl.instances[driver[net].first];
             const LibPin& out_pin = inst.cell->pins[driver[net].second];
-            if (inst.cell->is_sequential || out_pin.function.empty()) {
+            if (inst.cell->is_sequential || out_pin.function.empty() || inst.keep) {   // kept cells: cut points
                 n = make(GateType::INPUT, nl.net_names[net]);   // register output: a free variable
             } else {
                 std::function<std::shared_ptr<GateNode>(const std::string&)> pin = [&](const std::string& p) {
@@ -645,7 +645,7 @@ GateForest cellNetlistToForest(const CellNetlist& nl) {
     // state, from the Liberty ff group's next_state, becomes a root named nextStateName(net)
     // Hard macros: their input pins are cut points named like the elaborator names them
     for (const auto& inst : nl.instances) {
-        if (!inst.cell->is_macro) continue;
+        if (!inst.cell->is_macro && !inst.keep) continue;
         for (size_t k = 0; k < inst.pin_net.size(); ++k) {
             if (inst.pin_net[k] < 0 || inst.cell->pins[k].dir == PinDir::OUTPUT) continue;
             auto root = make(GateType::OUTPUT, macroInputName(inst.name, inst.cell->pins[k].name));
@@ -654,7 +654,7 @@ GateForest cellNetlistToForest(const CellNetlist& nl) {
         }
     }
     for (const auto& inst : nl.instances) {
-        if (!inst.cell->is_sequential || inst.cell->is_latch || inst.cell->ff_next_state.empty()) continue;
+        if (!inst.cell->is_sequential || inst.cell->is_latch || inst.cell->ff_next_state.empty() || inst.keep) continue;
         for (size_t k = 0; k < inst.pin_net.size(); ++k) {
             const LibPin& pin = inst.cell->pins[k];
             if (pin.dir != PinDir::OUTPUT || inst.pin_net[k] < 0) continue;

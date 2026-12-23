@@ -22,6 +22,9 @@ struct CellNetlist {
         std::string name;
         const LibCell* cell = nullptr;
         std::vector<int> pin_net;   // by library pin index; -1 when unconnected
+        // instantiated in the source (a hard macro, or a standard cell written in the RTL): passed
+        // through as is, never optimised, resized or remapped; equivalence checks cut at its pins
+        bool keep = false;
     };
 
     std::string name;

@@ -115,6 +115,26 @@ Design parseFile(const std::string& path) {
         for (const auto& lib : macroLibraries) loaded |= lib.path == p;
         if (!loaded) macroLibraries.push_back(readLiberty(p));
     }
+    // Standard cells written in the RTL (sg13cmos5l_mux4_1, configuration latches, ...): black boxes
+    // with the Liberty's pins, passed through to the netlist as they are (CellNetlist::Instance::keep)
+    std::vector<BlackBoxModule> stdcell_boxes;
+    {
+        std::vector<std::string> unresolved;
+        for (const auto& name : missing) {
+            bool known = false;
+            for (const auto& lib : macroLibraries) known |= lib.find(name) != nullptr;
+            if (!known) unresolved.push_back(name);
+        }
+        if (!unresolved.empty()) {
+            std::string file = macroCorner == "fast" ? "fast_1p32V_m40C" : macroCorner == "slow" ? "slow_1p08V_125C" : "typ_1p20V_25C";
+            std::string path = pdkRoot() + "/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_" + file + ".lib";
+            if (std::filesystem::exists(path)) {
+                Library cells = readLiberty(path);
+                for (const auto& name : unresolved)
+                    if (const LibCell* c = cells.find(name)) stdcell_boxes.push_back(blackBoxFromCell(*c));
+            }
+        }
+    }
     // SRAM inference: only when some module declares a memory, load every PDK SRAM for the corner
     SramInference srams;
     bool has_memory = false;
@@ -156,6 +176,7 @@ Design parseFile(const std::string& path) {
             }
         }
     }
+    for (auto& b : stdcell_boxes) blackboxes.push_back(std::move(b));
     return elaborate(modules, topModule, blackboxes, srams, adderStyle);
 }
 
@@ -518,7 +539,12 @@ int main(int argc, char* argv[]) {
                 const auto prefix = path.parent_path() / "sg13cmos5l_stdcell_";
                 const auto fast = prefix.string() + "fast_1p32V_m40C.lib";
                 const auto slow = prefix.string() + "slow_1p08V_125C.lib";
-                if (clk_ports.size() == 1 && design.macros.empty() &&
+                bool hard_macros = false;   // standard cells kept from the RTL do not count
+                for (const auto& m : design.macros) {
+                    const LibCell* c = lib.find(m.cell);
+                    hard_macros |= !c || c->is_macro;
+                }
+                if (clk_ports.size() == 1 && !hard_macros &&
                     path.filename().string().find("sg13cmos5l_stdcell_") == 0 &&
                     std::filesystem::exists(fast) && std::filesystem::exists(slow)) {
                     auto sdc = mappingConstraints();

@@ -108,8 +108,10 @@ int main(int argc, char* argv[]) {
     PlaceOptions popt;
     GrouteOptions gopt;
     std::string guide_path, macro_place_path, sdc_path;
-    bool fix_hold = false, cts = false, useful_skew = true;
+    bool fix_hold = false, cts = false, useful_skew = true, timing_driven = true, setup_repair = true, congestion_repair = true;
     double hold_margin = 50;
+    double time_limit_min = 0;   // -time-limit: wall-clock minutes for the whole run (0: none)
+    const auto run_start = std::chrono::steady_clock::now();
     try {
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -153,6 +155,10 @@ int main(int argc, char* argv[]) {
             else if (a == "-fix-hold") fix_hold = true;
             else if (a == "-cts") cts = true;
             else if (a == "-no-useful-skew") useful_skew = false;
+            else if (a == "-no-timing-driven") timing_driven = false;
+            else if (a == "-no-setup-repair") setup_repair = false;
+            else if (a == "-no-congestion-repair") congestion_repair = false;
+            else if (a == "-time-limit" && v) time_limit_min = std::atof(argv[++i]);
             else if (a == "-hold-margin" && v) hold_margin = std::atof(argv[++i]);
             else if (a == "-j" && v) threads = std::max(1, std::stoi(argv[++i]));
             else if (a == "-guide" && v) guide_path = argv[++i];
@@ -167,6 +173,9 @@ int main(int argc, char* argv[]) {
             else netlist_path = a;
         }
         if (netlist_path.empty()) return usage();
+        // -time-limit: detailed-routing negotiation and antenna repair stop once the run is this old
+        const auto deadline = time_limit_min > 0 ? run_start + std::chrono::milliseconds(static_cast<long long>(time_limit_min * 60000))
+                                                 : std::chrono::steady_clock::time_point::max();
         if (fix_hold && (sdc_path.empty() || !droute)) throw std::runtime_error("-fix-hold needs -sdc and -droute");
         if (cts && sdc_path.empty()) throw std::runtime_error("-cts needs -sdc (for the clock port and the timing)");
         if (!spef_path.empty() && (!place || !route || !droute)) {
@@ -393,6 +402,17 @@ int main(int argc, char* argv[]) {
             return to;
         };
         auto timeWith = [&](const CellNetlist& n, const std::string& c, const TimerOptions& to) { return analyzeNetlistTiming(rebind(n, *L[c]), *L[c], S[c], to); };
+        // the slow corner with wires estimated from the placement, with each net's worst setup slack
+        auto timeSlowEst = [&]() {
+            std::stringstream ss;
+            writePlacementSpef(ss, fp, netlist, lef);
+            SpefData est = readSpef(ss);
+            TimerOptions to;
+            to.paths = 0;
+            to.spef = &est;
+            to.net_slack = true;
+            return timeWith(netlist, "slow", to);
+        };
         // One repair pass at the given wires: returns the delay cells placed; `changed` gets the nets
         // that gained or lost a pin
         auto holdPass = [&](const TimerOptions& to, std::set<int>& changed) -> int {
@@ -497,6 +517,9 @@ int main(int argc, char* argv[]) {
         // ---- Clock tree on the placement (-cts), with useful skew when hold is repaired
         CtsOptions copt;
         const int max_pads = 8;
+        struct { bool ran = false; int rounds = 0, best_round = 0, fail0 = 0, fail = 0; double wns0 = 0, tns0 = 0, wns = 0, tns = 0, ms = 0; } tdp;
+        struct { bool ran = false; int rounds = 0, inflated = 0; long overflow0 = 0, overflow = 0; double ms = 0; } congestion;
+        struct { bool ran = false; int rounds = 0, sized = 0, buffers = 0, fail0 = 0, fail = 0; double wns0 = 0, tns0 = 0, wns = 0, tns = 0, ms = 0; } srp;
         int cts_clock = -1;
         CtsResult cts_res;
         int cts_old = 0;   // buffers of the tree from synthesis
@@ -509,6 +532,252 @@ int main(int argc, char* argv[]) {
             pr = placeDesign(fp, netlist, lef, popt);
             progress::log("placement: done, HPWL %.0f um", pr.hpwl_final);
             for (const auto& p : checkPlacement(fp, netlist, lef)) problems.push_back(p);
+            if (timing_driven && !sdc_path.empty() && problems.empty()) {
+                // Timing-driven placement: time the placed design at the slow corner with wires estimated
+                // from the placement; nets on failing (or nearly failing) paths pull harder, in proportion
+                // to how bad their worst path is, and the design is placed again. Weights build up over
+                // the rounds (a net critical twice pulls harder than one critical once); the round with
+                // the best worst slack is kept. Nothing happens when setup already passes.
+                auto tt0 = std::chrono::steady_clock::now();
+                loadCorners();
+                auto timeSlow = timeSlowEst;
+                TimingResult t = timeSlow();
+                tdp.wns0 = t.wns_setup;
+                tdp.tns0 = t.tns_setup;
+                tdp.fail0 = t.setup_violations;
+                tdp.wns = t.wns_setup;
+                tdp.tns = t.tns_setup;
+                tdp.fail = t.setup_violations;
+                progress::log("timing-driven placement: setup at slow %.0f ps, TNS %.0f ps (%d failing)", t.wns_setup, t.tns_setup, t.setup_violations);
+                const auto& clocks = S["slow"].clocks;
+                double period = clocks.empty() ? 0 : clocks[0].period;
+                if (t.setup_violations && period > 0) {
+                    std::vector<double> weight(netlist.netCount(), 1.0), best_weight;
+                    std::vector<FpComponent> best_place = fp.components;
+                    PlaceResult best_pr = pr;
+                    const double near = 0.05 * period;   // paths within 5% of the period count as critical too
+                    // up to 6 rounds; stops after 2 rounds without a better worst slack
+                    for (int round = 1; round <= 6 && round - tdp.best_round <= 2; ++round) {
+                        double wns = std::min(t.wns_setup, 0.0);
+                        int weighted = 0;
+                        for (size_t n = 0; n < weight.size() && n < t.net_setup_slack.size(); ++n) {
+                            double sl = t.net_setup_slack[n];
+                            if (sl >= near) continue;
+                            double crit = std::clamp((near - sl) / (near - wns), 0.0, 1.0);
+                            weight[n] = std::min(weight[n] * (1.0 + 2.0 * crit * crit), 16.0);
+                            weighted++;
+                        }
+                        popt.net_weight = weight;
+                        pr = placeDesign(fp, netlist, lef, popt);
+                        t = timeSlow();
+                        tdp.rounds = round;
+                        progress::log("timing-driven placement %d: %d nets weighted, setup at slow %.0f ps, TNS %.0f ps (%d failing), HPWL %.0f um", round, weighted,
+                                      t.wns_setup, t.tns_setup, t.setup_violations, pr.hpwl_final);
+                        if (t.wns_setup > tdp.wns || (t.wns_setup == tdp.wns && t.tns_setup > tdp.tns)) {
+                            tdp.wns = t.wns_setup;
+                            tdp.tns = t.tns_setup;
+                            tdp.fail = t.setup_violations;
+                            tdp.best_round = round;
+                            best_place = fp.components;
+                            best_pr = pr;
+                            best_weight = weight;
+                        }
+                        if (!t.setup_violations) break;
+                    }
+                    fp.components = best_place;
+                    pr = best_pr;
+                    popt.net_weight = best_weight;   // later re-placements (hold repair) keep the weights
+                    progress::log("timing-driven placement: keeping round %d, setup at slow %.0f ps", tdp.best_round, tdp.wns);
+                    for (const auto& p : checkPlacement(fp, netlist, lef)) problems.push_back(p);
+                }
+                tdp.ms = ms(tt0, std::chrono::steady_clock::now());
+                tdp.ran = true;
+            }
+            if (setup_repair && !sdc_path.empty() && problems.empty()) {
+                // Setup repair, measured and batched: each round times the design (slow corner, wires
+                // estimated from the placement), then tries two kinds of fixes, each as one batch that is
+                // kept only if the timing improves:
+                //   1. sizing: the drivers of failing nets go one drive strength up
+                //   2. load isolation: on a failing net, the loads with plenty of slack move behind a new
+                //      buffer, so the driver sees less load on the critical path
+                // A batch that makes things worse is undone and tried again on the worst quarter only.
+                // Nothing happens when setup already passes. The design is placed again at the end.
+                auto ts0 = std::chrono::steady_clock::now();
+                loadCorners();
+                TimingResult t = timeSlowEst();
+                srp.wns0 = srp.wns = t.wns_setup;
+                srp.tns0 = srp.tns = t.tns_setup;
+                srp.fail0 = srp.fail = t.setup_violations;
+                const auto& clocks = S["slow"].clocks;
+                const double period = clocks.empty() ? 0 : clocks[0].period;
+                if (t.setup_violations && period > 0) {
+                    std::map<std::string, std::vector<std::pair<int, std::string>>> family;   // base name -> (drive, cell)
+                    for (const auto& c : L["slow"]->cells) {
+                        size_t u = c.name.rfind('_');
+                        if (u == std::string::npos || u + 1 >= c.name.size()) continue;
+                        std::string base = c.name.substr(0, u), tail = c.name.substr(u + 1);
+                        if (tail.find_first_not_of("0123456789") != std::string::npos) continue;
+                        if (base.find("dlygate") != std::string::npos || !lef.findMacro(c.name) || !lib.find(c.name)) continue;
+                        family[base].push_back({std::stoi(tail), c.name});
+                    }
+                    for (auto& f : family) std::sort(f.second.begin(), f.second.end());
+                    auto nextSize = [&](const std::string& name) -> std::string {
+                        size_t u = name.rfind('_');
+                        if (u == std::string::npos) return "";
+                        auto it = family.find(name.substr(0, u));
+                        if (it == family.end()) return "";
+                        for (size_t k = 0; k + 1 < it->second.size(); ++k)
+                            if (it->second[k].second == name) return it->second[k + 1].second;
+                        return "";
+                    };
+                    auto resize = [&](int i, const std::string& to) {
+                        auto& inst = netlist.instances[i];
+                        const LibCell* c = lib.find(to);
+                        std::vector<int> pn(c->pins.size(), -1);
+                        for (size_t k = 0; k < inst.cell->pins.size(); ++k) {
+                            int q = pinOf(c, inst.cell->pins[k].name);
+                            if (q >= 0) pn[q] = inst.pin_net[k];
+                        }
+                        inst.cell = c;
+                        inst.pin_net = std::move(pn);
+                        fp.components[i].macro = lef.findMacro(to);
+                    };
+                    auto better = [](const TimingResult& a, const TimingResult& b) {   // a improves on b
+                        return (a.tns_setup > b.tns_setup + 1e-6 && a.wns_setup >= b.wns_setup - 1.0) ||
+                               (a.wns_setup > b.wns_setup + 1.0 && a.tns_setup >= b.tns_setup * 1.02);
+                    };
+                    const LibCell* buf2 = lib.find("sg13cmos5l_buf_2");
+                    const LibCell* buf4 = lib.find("sg13cmos5l_buf_4");
+                    int serial = 0;
+                    for (int round = 1; round <= 12 && t.setup_violations; ++round) {
+                        // drivers and loads of every net; each instance's slack as a load (rebuilt after
+                        // sizing: a bigger cell may order its pins differently)
+                        std::vector<int> driver;
+                        std::vector<std::vector<std::pair<int, int>>> loads;
+                        std::vector<double> inst_slack;
+                        auto connectivity = [&]() {
+                            driver.assign(netlist.netCount(), -1);
+                            loads.assign(netlist.netCount(), {});
+                            inst_slack.assign(netlist.instances.size(), 1e30);
+                            for (size_t i = 0; i < netlist.instances.size(); ++i) {
+                                const auto& inst = netlist.instances[i];
+                                for (size_t k = 0; k < inst.cell->pins.size(); ++k) {
+                                    int n = inst.pin_net[k];
+                                    if (n <= CellNetlist::kConst1) continue;
+                                    if (inst.cell->pins[k].dir == PinDir::OUTPUT) {
+                                        driver[n] = static_cast<int>(i);
+                                        if (static_cast<size_t>(n) < t.net_setup_slack.size()) inst_slack[i] = std::min(inst_slack[i], t.net_setup_slack[n]);
+                                    } else {
+                                        loads[n].push_back({static_cast<int>(i), static_cast<int>(k)});
+                                    }
+                                }
+                            }
+                            for (const auto& e : t.endpoints)
+                                if (e.max && e.inst >= 0) inst_slack[e.inst] = std::min(inst_slack[e.inst], e.slack);
+                        };
+                        connectivity();
+                        std::vector<std::pair<double, int>> failing;   // (slack, net), worst first
+                        for (size_t n = 2; n < t.net_setup_slack.size(); ++n)
+                            if (t.net_setup_slack[n] < 0 && driver[n] >= 0) failing.push_back({t.net_setup_slack[n], static_cast<int>(n)});
+                        std::sort(failing.begin(), failing.end());
+                        bool progress_made = false;
+                        auto tryBatch = [&](const char* what, auto apply) -> int {
+                            for (double frac : {1.0, 0.25}) {
+                                CellNetlist nl_save = netlist;
+                                std::vector<FpComponent> fp_save = fp.components;
+                                int done = apply(frac);
+                                if (!done) return 0;
+                                TimingResult t2 = timeSlowEst();
+                                if (better(t2, t)) {
+                                    progress::log("setup repair %d: %s %d (%s), setup at slow %.0f ps, TNS %.0f ps (%d failing)", round, what, done,
+                                                  frac < 1 ? "the worst quarter" : "all", t2.wns_setup, t2.tns_setup, t2.setup_violations);
+                                    t = std::move(t2);
+                                    progress_made = true;
+                                    return done;
+                                }
+                                netlist = std::move(nl_save);
+                                fp.components = std::move(fp_save);
+                            }
+                            return 0;
+                        };
+                        // 1. sizing
+                        std::vector<int> grow;
+                        {
+                            std::set<int> seen;
+                            for (const auto& [sl, n] : failing) {
+                                int d = driver[n];
+                                if (fp.components[d].fixed || fp.components[d].macro->cls == MacroClass::BLOCK || !seen.insert(d).second) continue;
+                                if (!nextSize(netlist.instances[d].cell->name).empty()) grow.push_back(d);
+                            }
+                        }
+                        srp.sized += tryBatch("cells sized up", [&](double frac) {
+                            size_t k = std::max<size_t>(1, static_cast<size_t>(grow.size() * frac));
+                            int done = 0;
+                            for (size_t q = 0; q < grow.size() && q < k; ++q) {
+                                resize(grow[q], nextSize(netlist.instances[grow[q]].cell->name));
+                                done++;
+                            }
+                            return done;
+                        });
+                        // 2. load isolation
+                        connectivity();
+                        if (buf2 && buf4) {
+                            const double plenty = 0.1 * period;
+                            srp.buffers += tryBatch("loads moved behind buffers on", [&](double frac) {
+                                size_t k = std::max<size_t>(1, static_cast<size_t>(failing.size() * frac));
+                                int done = 0;
+                                for (size_t q = 0; q < failing.size() && q < k; ++q) {
+                                    auto [sl, n] = failing[q];
+                                    if (n >= static_cast<int>(loads.size()) || loads[n].size() < 3) continue;
+                                    std::vector<std::pair<int, int>> move;
+                                    for (const auto& ld : loads[n])
+                                        if (inst_slack[ld.first] > sl + plenty && !fp.components[ld.first].fixed &&
+                                            fp.components[ld.first].macro->cls != MacroClass::BLOCK)
+                                            move.push_back(ld);
+                                    if (move.size() < 2 || move.size() == loads[n].size()) continue;
+                                    const LibCell* bc = move.size() > 8 ? buf4 : buf2;
+                                    int nn = netlist.addNet("setup_iso_net_" + std::to_string(serial));
+                                    CellNetlist::Instance b;
+                                    b.name = "setup_iso_buf_" + std::to_string(serial++);
+                                    b.cell = bc;
+                                    b.pin_net.assign(bc->pins.size(), -1);
+                                    Dbu cx = 0, cy = 0;
+                                    for (const auto& ld : move) {
+                                        netlist.instances[ld.first].pin_net[ld.second] = nn;
+                                        cx += fp.components[ld.first].x / static_cast<Dbu>(move.size());
+                                        cy += fp.components[ld.first].y / static_cast<Dbu>(move.size());
+                                    }
+                                    for (size_t p = 0; p < bc->pins.size(); ++p) b.pin_net[p] = bc->pins[p].dir == PinDir::OUTPUT ? nn : n;
+                                    netlist.instances.push_back(std::move(b));
+                                    FpComponent c;
+                                    c.instance = static_cast<int>(netlist.instances.size()) - 1;
+                                    c.macro = lef.findMacro(bc->name);
+                                    c.placed = true;
+                                    c.x = cx;
+                                    c.y = cy;
+                                    fp.components.push_back(c);
+                                    done++;
+                                }
+                                return done;
+                            });
+                        }
+                        srp.rounds = round;
+                        if (!progress_made) break;
+                    }
+                    if (srp.sized || srp.buffers) {
+                        pr = placeDesign(fp, netlist, lef, popt);
+                        for (const auto& p : checkPlacement(fp, netlist, lef)) problems.push_back(p);
+                        t = timeSlowEst();
+                        progress::log("setup repair: placed again, setup at slow %.0f ps, TNS %.0f ps (%d failing), HPWL %.0f um", t.wns_setup, t.tns_setup,
+                                      t.setup_violations, pr.hpwl_final);
+                    }
+                    srp.wns = t.wns_setup;
+                    srp.tns = t.tns_setup;
+                    srp.fail = t.setup_violations;
+                }
+                srp.ms = ms(ts0, std::chrono::steady_clock::now());
+                srp.ran = true;
+            }
             if (cts && problems.empty()) {
                 auto tc = std::chrono::steady_clock::now();
                 loadCorners();
@@ -566,6 +835,7 @@ int main(int argc, char* argv[]) {
                 auto th = std::chrono::steady_clock::now();
                 loadCorners();
                 // passes until nothing is added: a large hold gap needs a chain of several delay cells
+                int first_pass = 0;
                 for (int pass = 1; pass <= 8; ++pass) {
                     std::stringstream ss;
                     writePlacementSpef(ss, fp, netlist, lef);
@@ -578,11 +848,16 @@ int main(int argc, char* argv[]) {
                     hold_pre += placed;
                     progress::log("hold repair before routing, pass %d: %d delay cells placed (wires estimated from the placement)", pass, placed);
                     if (!placed) break;
+                    if (pass == 1) first_pass = placed;
+                    // a pass that adds under 1% of what the first one did is the tail: the few cells left
+                    // are placed after routing, with the real wires, instead of re-placing the design again
+                    bool tail = pass > 1 && placed * 100 < first_pass;
                     // place everything again with the delay cells in the netlist: the placer spreads them
                     // like any other cell, instead of packing them all next to the pins they feed
                     pr = placeDesign(fp, netlist, lef, popt);
                     progress::log("placement again with the delay cells: HPWL %.0f um", pr.hpwl_final);
                     if (cts_clock >= 0) rebuildClock();
+                    if (tail) break;
                 }
                 for (const auto& p : checkPlacement(fp, netlist, lef)) problems.push_back(p);
                 hold_pre_ms = ms(th, std::chrono::steady_clock::now());
@@ -593,9 +868,86 @@ int main(int argc, char* argv[]) {
         GrouteResult gr;
         bool routed = route && place && problems.empty();
         if (routed) {
+            if (timing_driven && !sdc_path.empty()) {
+                // timing-driven routing: nets on failing or nearly failing paths (timed on the final
+                // placement) are routed first and take fewer detours
+                loadCorners();
+                std::stringstream ss;
+                writePlacementSpef(ss, fp, netlist, lef);
+                SpefData est = readSpef(ss);
+                TimerOptions to;
+                to.paths = 0;
+                to.spef = &est;
+                to.net_slack = true;
+                TimingResult t = timeWith(netlist, "slow", to);
+                const auto& clocks = S["slow"].clocks;
+                double near = clocks.empty() ? 0 : 0.05 * clocks[0].period, wns = std::min(t.wns_setup, 0.0);
+                gopt.net_criticality.assign(netlist.netCount(), 0.0);
+                int critical = 0;
+                for (size_t n = 0; n < t.net_setup_slack.size(); ++n) {
+                    double sl = t.net_setup_slack[n];
+                    if (sl >= near) continue;
+                    gopt.net_criticality[n] = std::clamp((near - sl) / (near - wns), 0.05, 1.0);
+                    critical++;
+                }
+                progress::log("timing-driven routing: setup at slow %.0f ps before routing, %d nets critical", t.wns_setup, critical);
+            }
             progress::log("global routing: started");
             gr = globalRoute(fp, netlist, lef, gopt);
             progress::log("global routing: done, overflow %ld", gr.overflow_2d);
+            // only for an overflow above 0.2% of the gcell edges: detailed routing absorbs a few
+            if (congestion_repair && static_cast<double>(gr.overflow_2d) > 0.002 * 2.0 * gr.gx * gr.gy) {
+                // Congestion-driven placement, measured: global routing reports how full each gcell's
+                // edges are. Cells in gcells that are over capacity count for more area when the design
+                // is spread again (in proportion to how far over), so those regions empty out; cells
+                // elsewhere are untouched. Placement and global routing run again; the round with the
+                // least overflow is kept. Inflation builds up over the rounds where it is still needed.
+                auto tc0 = std::chrono::steady_clock::now();
+                congestion.overflow0 = gr.overflow_2d;
+                std::vector<double> inflation(netlist.instances.size(), 1.0);
+                for (int round = 1; round <= 3 && static_cast<double>(gr.overflow_2d) > 0.002 * 2.0 * gr.gx * gr.gy; ++round) {
+                    int hot = 0;
+                    for (const auto& c : fp.components) {
+                        if (c.fixed || c.instance < 0 || c.macro->cls == MacroClass::BLOCK) continue;
+                        int gx = std::clamp(static_cast<int>((c.x + c.macro->width / 2 - gr.origin_x) / gr.gcell), 0, gr.gx - 1);
+                        int gy = std::clamp(static_cast<int>((c.y + c.macro->height / 2 - gr.origin_y) / gr.gcell), 0, gr.gy - 1);
+                        float r = gr.gcell_congestion[static_cast<size_t>(gy) * gr.gx + gx];
+                        if (r <= 1.0f) continue;
+                        if (static_cast<size_t>(c.instance) >= inflation.size()) inflation.resize(c.instance + 1, 1.0);
+                        inflation[c.instance] = std::min(inflation[c.instance] * (1.0 + std::min(1.0, 2.0 * (r - 1.0))), 3.0);
+                        hot++;
+                    }
+                    if (!hot) break;
+                    auto comps = fp.components;
+                    auto nl_save = netlist;
+                    PlaceResult pr_save = pr;
+                    auto fillers = fp.fillers;
+                    CtsResult cts_save = cts_res;
+                    popt.cell_inflation = inflation;
+                    pr = placeDesign(fp, netlist, lef, popt);
+                    if (cts_clock >= 0) rebuildClock();
+                    fp.fillers.clear();
+                    fill();
+                    GrouteResult g2 = globalRoute(fp, netlist, lef, gopt);
+                    progress::log("congestion repair %d: %d cells in over-full gcells inflated; overflow %ld -> %ld, HPWL %.0f um", round, hot, gr.overflow_2d,
+                                  g2.overflow_2d, pr.hpwl_final);
+                    congestion.rounds = round;
+                    if (g2.overflow_2d < gr.overflow_2d) {
+                        gr = std::move(g2);
+                        congestion.inflated = hot;
+                    } else {
+                        fp.components = std::move(comps);
+                        netlist = std::move(nl_save);
+                        pr = pr_save;
+                        fp.fillers = std::move(fillers);
+                        cts_res = cts_save;
+                        break;
+                    }
+                }
+                congestion.overflow = gr.overflow_2d;
+                congestion.ran = true;
+                congestion.ms = ms(tc0, std::chrono::steady_clock::now());
+            }
             if (!guide_path.empty()) {
                 std::ofstream g(guide_path);
                 if (!g) throw std::runtime_error("cannot write " + guide_path);
@@ -613,6 +965,7 @@ int main(int argc, char* argv[]) {
         if (detailed) {
             DrouteOptions dopt;
             dopt.threads = threads;
+            dopt.deadline = deadline;
             if (const char* w = std::getenv("FASTPNR_ASTAR_WEIGHT")) dopt.astar_weight = std::atof(w);
             if (const char* v = std::getenv("FASTPNR_VIA_COST")) dopt.via_cost = std::atof(v);
             if (const char* v = std::getenv("FASTPNR_OTHER_LAYER")) dopt.other_layer = std::atof(v);
@@ -694,6 +1047,10 @@ int main(int argc, char* argv[]) {
             size_t last = SIZE_MAX;
             int stuck = 0;
             for (int round = 0; antenna && round < max_rounds; ++round) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    progress::log("antenna: time limit reached, repair stopped");
+                    break;
+                }
                 ar = checkAntennas(fp, netlist, lef, dr, antenna_scale, round ? &dr.rerouted : only_first);
                 progress::log("antenna: %zu violations on %d nets (%d nets checked)", ar.violations.size(), ar.nets_failing, ar.nets_checked);
                 if (round == 0 && !only_first) { antenna_first = static_cast<int>(ar.violations.size()); antenna_checked = ar.nets_checked; }
@@ -823,7 +1180,9 @@ int main(int argc, char* argv[]) {
             }
             if (routed) {
                 std::cout << std::setprecision(2) << "Routing     " << gr.gx << " x " << gr.gy << " gcells of " << lef.toMicrons(gr.gcell) << " um, "
-                          << gr.routed_nets << " nets routed (" << gr.local_nets << " inside one gcell), " << gr.iterations << " negotiation rounds\n";
+                          << gr.routed_nets << " nets routed (" << gr.local_nets << " inside one gcell), " << gr.iterations << " negotiation rounds"
+                          << (gr.critical_nets ? ", " + std::to_string(gr.critical_nets) + " timing-critical nets routed first" : std::string())
+                          << (gr.stopped_slow ? ", stopped: overflow stopped falling" : std::string()) << "\n";
                 std::cout << "            Layer      Dir  Resources  Derated   Demand  Usage   Overflow (max)\n";
                 long tr = 0, td = 0, to = 0;
                 for (const auto& l : gr.layers) {
@@ -850,6 +1209,24 @@ int main(int argc, char* argv[]) {
                               << " nets moved up a layer, " << diodes << " diodes inserted (" << antenna_reroutes << " re-routes), " << ar.violations.size()
                               << " left, " << antenna_ms / 1000 << " s"
                               << (antenna_no_room ? ", " + std::to_string(antenna_no_room) + " gates had no room for a diode" : std::string()) << "\n";
+                if (tdp.ran)
+                    std::cout << std::setprecision(0) << "Timing-driven placement  setup at slow " << tdp.wns0 << " ps, TNS " << tdp.tns0 << " ps (" << tdp.fail0 << " failing)"
+                              << (tdp.fail0 ? " -> " + std::to_string(static_cast<long>(tdp.wns)) + " ps, TNS " + std::to_string(static_cast<long>(tdp.tns)) + " ps (" +
+                                                 std::to_string(tdp.fail) + " failing) after " + std::to_string(tdp.rounds) + " weighted placements, round " +
+                                                 std::to_string(tdp.best_round) + " kept"
+                                           : std::string(", nothing to do"))
+                              << std::setprecision(1) << ", " << tdp.ms / 1000 << " s\n";
+                if (congestion.ran)
+                    std::cout << std::setprecision(1) << "Congestion  global-routing overflow " << congestion.overflow0 << " -> " << congestion.overflow << " after "
+                              << congestion.rounds << " rounds of re-placement with " << congestion.inflated << " cells in over-full gcells inflated, "
+                              << congestion.ms / 1000 << " s\n";
+                if (srp.ran)
+                    std::cout << std::setprecision(0) << "Setup repair  setup at slow " << srp.wns0 << " ps, TNS " << srp.tns0 << " ps (" << srp.fail0 << " failing)"
+                              << (srp.fail0 ? " -> " + std::to_string(static_cast<long>(srp.wns)) + " ps, TNS " + std::to_string(static_cast<long>(srp.tns)) + " ps (" +
+                                                  std::to_string(srp.fail) + " failing): " + std::to_string(srp.sized) + " cells sized up, " +
+                                                  std::to_string(srp.buffers) + " buffers isolating loads, " + std::to_string(srp.rounds) + " rounds"
+                                            : std::string(", nothing to do"))
+                              << std::setprecision(1) << ", " << srp.ms / 1000 << " s\n";
                 if (cts_clock >= 0)
                     std::cout << std::setprecision(1) << "Clock tree  " << cts_res.sinks << " clock pins, " << cts_res.buffers << " buffers in " << cts_res.levels << " levels, "
                               << cts_res.pads << " pad buffers for useful skew (" << skew_rep.padded << " registers, " << skew_rep.dropped

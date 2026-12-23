@@ -71,6 +71,7 @@ void NetlistBuilder::finish(const std::vector<std::pair<std::string, int>>& root
         if (!cell) throw std::runtime_error("macro " + m.cell + " is not in the loaded libraries");
         auto& inst = addCell(cell);
         inst.name = m.name;
+        inst.keep = true;
         auto pin = [&](const std::string& name) {
             int k = cell->pinIndex(name);
             if (k < 0) throw std::runtime_error("macro " + m.cell + " has no pin " + name);

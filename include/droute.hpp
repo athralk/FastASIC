@@ -14,6 +14,7 @@
 #include "floorplan.hpp"
 #include "groute.hpp"
 #include "lef.hpp"
+#include <chrono>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -38,6 +39,9 @@ struct DrouteOptions {
     double top_via_factor = 1.0;    // extra cost of the via up to the top routing layer
     double other_layer = 1.0;       // inside a guide but not on the layer global routing chose (higher values added vias on mul16)
     double astar_weight = 1.2;      // A* estimate weight: 1.2 halves the search for 0.2% more wire (mac32)
+    // wall-clock deadline: negotiation stops between rounds once it has passed (the layout is
+    // written with whatever conflicts are left, and they are reported); default none
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     int threads = 1;                // worker threads for spatial-wave parallel routing (portable std::thread)
     // Incremental re-route: with `keep`, every net keeps its routing from that earlier call except the
     // netlist nets in `reroute` (and any kept route that a new pin or obstacle now blocks); negotiation

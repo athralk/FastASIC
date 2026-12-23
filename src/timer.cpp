@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -27,6 +28,7 @@ struct Node {
 struct Arc {
     int from, to;
     const LibArc* arc;
+    bool disabled = false;   // set_disable_timing
 };
 
 struct Candidate {
@@ -93,6 +95,198 @@ class Timer {
         if (node.port >= 0) return nl.port_bits[node.port].name;
         const auto& inst = nl.instances[node.inst];
         return inst.name + "/" + inst.cell->pins[node.pin].name;
+    }
+
+    // ---------------------------------------------------------------- timing exceptions
+    bool use_exceptions = true;                 // false: the reference pass that counts what they exclude
+    std::vector<uint8_t> blk_max, blk_min;      // nodes whose arrival is dropped (setup / hold analysis)
+    std::vector<uint8_t> disabled_inst;         // set_disable_timing, every arc of the instance
+    std::vector<std::vector<const SdcDisable*>> disabled_pins;   // ... or only -from/-to arcs
+
+    static std::string tagged(const std::string& p, const char* tag) {
+        size_t n = std::strlen(tag);
+        return p.compare(0, n, tag) == 0 ? p.substr(n) : "";
+    }
+    bool cellMatches(const std::vector<std::string>& pats, const std::string& inst) const {
+        for (const auto& p : pats) {
+            std::string q = p.rfind("@cell:", 0) == 0 ? p.substr(6) : p;
+            if (globMatch(q, inst)) return true;
+        }
+        return false;
+    }
+    bool arcDisabled(size_t i, const LibArc& arc) const {
+        if (disabled_inst.empty()) return false;
+        if (disabled_inst[i]) return true;
+        for (const SdcDisable* d : disabled_pins[i]) {
+            const auto& pins = nl.instances[i].cell->pins;
+            if ((d->from_pin.empty() || pins[arc.from_pin].name == d->from_pin) && (d->to_pin.empty() || pins[arc.to_pin].name == d->to_pin)) return true;
+        }
+        return false;
+    }
+    void resolveDisables() {
+        if (sdc.disables.empty()) return;
+        disabled_inst.assign(nl.instances.size(), 0);
+        disabled_pins.assign(nl.instances.size(), {});
+        int matched = 0;
+        for (size_t i = 0; i < nl.instances.size(); ++i) {
+            for (const auto& d : sdc.disables) {
+                if (!cellMatches(d.cells, nl.instances[i].name)) continue;
+                matched++;
+                if (d.from_pin.empty() && d.to_pin.empty()) disabled_inst[i] = 1;
+                else disabled_pins[i].push_back(&d);
+            }
+        }
+        res.exception_notes.push_back("set_disable_timing: " + std::to_string(matched) + " cells");
+    }
+
+    enum class Role { FROM, THROUGH, TO };
+    // The timing nodes an object list names, for its place in an exception
+    std::vector<int> resolve(const std::vector<std::string>& pats, Role role) const {
+        std::vector<int> out;
+        auto cellPins = [&](size_t i) {
+            const auto& inst = nl.instances[i];
+            for (size_t k = 0; k < inst.cell->pins.size(); ++k) {
+                int n = inst_base[i] + static_cast<int>(k);
+                bool output = inst.cell->pins[k].dir == PinDir::OUTPUT;
+                if (role == Role::TO ? !checks[n].empty() : output) out.push_back(n);
+            }
+        };
+        for (const auto& p : pats) {
+            if (p == "@registers") {
+                for (size_t i = 0; i < nl.instances.size(); ++i)
+                    if (nl.instances[i].cell->is_sequential) cellPins(i);
+            } else if (std::string q = tagged(p, "@cell:"); !q.empty()) {
+                for (size_t i = 0; i < nl.instances.size(); ++i)
+                    if (globMatch(q, nl.instances[i].name)) cellPins(i);
+            } else if (std::string q = tagged(p, "@pin:"); !q.empty()) {
+                size_t slash = q.rfind('/');
+                std::string ip = slash == std::string::npos ? "*" : q.substr(0, slash), pp = slash == std::string::npos ? q : q.substr(slash + 1);
+                for (size_t i = 0; i < nl.instances.size(); ++i) {
+                    if (!globMatch(ip, nl.instances[i].name)) continue;
+                    const auto& pins = nl.instances[i].cell->pins;
+                    for (size_t k = 0; k < pins.size(); ++k)
+                        if (globMatch(pp, pins[k].name)) out.push_back(inst_base[i] + static_cast<int>(k));
+                }
+            } else if (std::string q = tagged(p, "@net:"); !q.empty()) {
+                for (size_t net = 2; net < nl.netCount(); ++net) {
+                    if (!globMatch(q, nl.net_names[net])) continue;
+                    if (role == Role::TO) for (int l : net_loads[net]) out.push_back(l);
+                    else if (net_driver[net] >= 0) out.push_back(net_driver[net]);
+                }
+            } else if (p.rfind("@", 0) == 0 && p != "@inputs" && p != "@inputs_no_clocks" && p != "@outputs") {
+                continue;   // clocks and other objects name no node here
+            } else {
+                for (size_t q = 0; q < nl.port_bits.size(); ++q)
+                    if (portMatches(p, q)) out.push_back(static_cast<int>(q));
+            }
+        }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    }
+    // Start points: input ports with a delay, and the outputs of sequential cells
+    bool isStart(int n) const {
+        const Node& nd = nodes[n];
+        if (nd.kind == NodeKind::PORT_IN) return !clock_net[n];
+        return nd.kind == NodeKind::PIN_OUT && nl.instances[nd.inst].cell->is_sequential && !clock_net[n];
+    }
+    std::vector<Candidate> pass(const std::vector<uint8_t>& bmax, const std::vector<uint8_t>& bmin) {
+        blk_max = bmax;
+        blk_min = bmin;
+        initialize();
+        propagate();
+        std::vector<Candidate> c;
+        checkAll(c);
+        return c;
+    }
+    void applyBlock(size_t n) {
+        if (!use_exceptions) return;
+        for (Edge e : kEdges) {
+            size_t i = n * 2 + e;
+            if (!blk_max.empty() && blk_max[n]) arr_max[i] = -kInf;
+            if (!blk_min.empty() && blk_min[n]) arr_min[i] = kInf;
+        }
+    }
+
+    // All passes: the main one (exceptions without -to block their nodes everywhere), and one or two
+    // more for each exception that names endpoints together with -from / -through
+    std::vector<Candidate> timeWithExceptions() {
+        const size_t N = nodes.size();
+        std::vector<uint8_t> gmax(N, 0), gmin(N, 0);
+        struct Shift { double setup = 0, hold = 0; };
+        std::vector<Shift> shift(N);                        // multicycle: whole periods, per endpoint
+        std::vector<uint8_t> drop_max(N, 0), drop_min(N, 0);   // false paths to endpoints
+        std::vector<std::pair<std::vector<uint8_t>, std::vector<Candidate>>> replaced;   // (endpoints, their candidates)
+        const double period = clock ? clock->period : 0;
+        int n_false = 0, n_multi = 0;
+        for (const auto& ex : sdc.exceptions) {
+            auto F = resolve(ex.from, Role::FROM), T = resolve(ex.through, Role::THROUGH), Q = resolve(ex.to, Role::TO);
+            bool named_from = !ex.from.empty(), named_through = !ex.through.empty(), named_to = !ex.to.empty();
+            if ((named_from && F.empty()) || (named_through && T.empty()) || (named_to && Q.empty())) {
+                res.warnings.push_back("timing exception matches nothing: " + ex.text);
+                continue;
+            }
+            std::vector<uint8_t> in_q(N, named_to ? 0 : 1);
+            for (int q : Q) in_q[q] = 1;
+            ex.false_path ? n_false++ : n_multi++;
+            if (ex.false_path) {
+                if (!named_to) {
+                    for (int n : F) { if (ex.setup) gmax[n] = 1; if (ex.hold) gmin[n] = 1; }
+                    for (int n : T) { if (ex.setup) gmax[n] = 1; if (ex.hold) gmin[n] = 1; }
+                } else if (!named_from && !named_through) {
+                    for (int q : Q) { if (ex.setup) drop_max[q] = 1; if (ex.hold) drop_min[q] = 1; }
+                } else {
+                    std::vector<uint8_t> bmax(N, 0), bmin(N, 0);
+                    for (int n : F) { if (ex.setup) bmax[n] = 1; if (ex.hold) bmin[n] = 1; }
+                    for (int n : T) { if (ex.setup) bmax[n] = 1; if (ex.hold) bmin[n] = 1; }
+                    auto c = pass(bmax, bmin);
+                    std::vector<Candidate> keep;
+                    for (const auto& x : c) if (in_q[x.node] && (x.max ? ex.setup : ex.hold)) keep.push_back(x);
+                    std::vector<uint8_t> mask(N * 2, 0);   // node * 2 + max
+                    for (int q : Q) { if (ex.setup) mask[q * 2 + 1] = 1; if (ex.hold) mask[q * 2] = 1; }
+                    replaced.push_back({mask, keep});
+                }
+                continue;
+            }
+            // multicycle: setup N moves the setup edge N-1 periods (and the hold edge with it);
+            // -hold M moves the hold edge M periods back
+            double s = ex.setup ? ex.multiplier - 1 : 0, h = ex.setup ? ex.multiplier - 1 : -ex.multiplier;
+            if (!named_from) {
+                for (size_t q = 0; q < N; ++q) if (in_q[q]) { shift[q].setup += s; shift[q].hold += h; }
+                continue;
+            }
+            std::vector<uint8_t> none(N, 0), others(N, 0), from_mask(N, 0);
+            for (int n : F) from_mask[n] = 1;
+            for (size_t n = 0; n < N; ++n) others[n] = isStart(static_cast<int>(n)) && !from_mask[n];
+            auto normal = pass(from_mask, from_mask);   // paths not from F: unchanged
+            auto moved = pass(others, others);          // paths from F only: shifted
+            std::vector<Candidate> keep;
+            for (const auto& x : normal) if (in_q[x.node]) keep.push_back(x);
+            for (auto x : moved) {
+                if (!in_q[x.node]) continue;
+                if (x.max) { x.required += s * period; x.slack += s * period; }
+                else { x.required += h * period; x.slack -= h * period; }
+                keep.push_back(x);
+            }
+            std::vector<uint8_t> mask(N * 2, 0);
+            for (size_t q = 0; q < N; ++q) if (in_q[q]) mask[q * 2] = mask[q * 2 + 1] = 1;
+            replaced.push_back({mask, keep});
+        }
+        auto cands = pass(gmax, gmin);   // the main pass last: path reports trace its arrays
+        std::vector<Candidate> out;
+        std::vector<uint8_t> replaced_mask(N * 2, 0);
+        for (const auto& r : replaced) for (size_t k = 0; k < r.first.size(); ++k) replaced_mask[k] |= r.first[k];
+        for (auto c : cands) {
+            if (replaced_mask[c.node * 2 + c.max]) continue;
+            if (c.max ? drop_max[c.node] : drop_min[c.node]) continue;
+            if (c.max) { c.required += shift[c.node].setup * period; c.slack += shift[c.node].setup * period; }
+            else { c.required += shift[c.node].hold * period; c.slack -= shift[c.node].hold * period; }
+            out.push_back(c);
+        }
+        for (const auto& r : replaced) for (const auto& c : r.second) out.push_back(c);
+        if (n_false || n_multi)
+            res.exception_notes.push_back(std::to_string(n_false) + " false path and " + std::to_string(n_multi) + " multicycle commands");
+        return out;
     }
 
     void build() {
@@ -215,11 +409,11 @@ class Timer {
                     break;
                 case TimingType::COMBINATIONAL:
                 case TimingType::RISING_EDGE: case TimingType::FALLING_EDGE:
-                    fanin[to].push_back({from, to, &arc});
-                    fanout[from].push_back({from, to, &arc});
+                    fanin[to].push_back({from, to, &arc, arcDisabled(i, arc)});
+                    fanout[from].push_back({from, to, &arc, arcDisabled(i, arc)});
                     break;
                 default:
-                    if (isCheck(arc.type) && inst.pin_net[arc.to_pin] >= 0) checks[to].push_back({from, to, &arc});
+                    if (isCheck(arc.type) && inst.pin_net[arc.to_pin] >= 0) checks[to].push_back({from, to, &arc, arcDisabled(i, arc)});
                     break;
                 }
             }
@@ -436,6 +630,7 @@ class Timer {
     }
 
     void propagate() {
+        for (size_t n = 0; n < nodes.size(); ++n) if (fixed[n]) applyBlock(n);
         for (int n : order) {
             if (fixed[n]) continue;
             const Node& node = nodes[n];
@@ -454,11 +649,13 @@ class Timer {
                     slew_min[i] = slew_min[j] < kInf ? std::hypot(slew_min[j] * convert, factor * dmin) : kInf;
                     pred_max[i] = pred_min[i] = static_cast<int>(j);
                 }
+                applyBlock(n);
                 continue;
             }
             if (node.kind != NodeKind::PIN_OUT) continue;
             std::array<double, 4> cap = node.net > CellNetlist::kConst1 ? net_cap[node.net] : std::array<double, 4>{0.0, 0.0, 0.0, 0.0};
             for (const Arc& a : fanin[n]) {
+                if (a.disabled && use_exceptions) continue;
                 if (clock_net[n] && !clock_net[a.from]) continue;   // clock tree: only clock-to-clock arcs
                 const LibArc& arc = *a.arc;
                 for (Edge in : kEdges) {
@@ -498,6 +695,7 @@ class Timer {
                     }
                 }
             }
+            applyBlock(n);
         }
     }
 
@@ -527,9 +725,43 @@ class Timer {
     void checkAll(std::vector<Candidate>& cands) {
         for (size_t n = 0; n < nodes.size(); ++n) {
             for (const Arc& a : checks[n]) {
+                if (a.disabled && use_exceptions) continue;
                 const LibArc& arc = *a.arc;
                 int c = a.from;
-                if (!clock_net[c]) continue;   // checked against a pin that is not a clock
+                if (!clock_net[c]) {
+                    // A latch whose enable comes from logic, not from the clock (a configuration latch
+                    // loaded by a register): D is checked against the enable's own arrival, both
+                    // launched by the same clock edge (a data-to-data check). Other cells: no check.
+                    const Node& dn = nodes[n];
+                    if (dn.inst < 0 || !nl.instances[dn.inst].cell->is_latch) continue;
+                    bool rising_e = arc.type == TimingType::SETUP_RISING || arc.type == TimingType::HOLD_RISING;
+                    bool setup = arc.type == TimingType::SETUP_RISING || arc.type == TimingType::SETUP_FALLING;
+                    bool hold = arc.type == TimingType::HOLD_RISING || arc.type == TimingType::HOLD_FALLING;
+                    if (!setup && !hold) continue;
+                    size_t gi = static_cast<size_t>(c) * 2 + (rising_e ? RISE : FALL);
+                    for (Edge e : kEdges) {
+                        const LibTable& table = e == RISE ? arc.rise_constraint : arc.fall_constraint;
+                        if (table.empty()) continue;
+                        size_t di = n * 2 + e;
+                        TableArgs args;
+                        if (setup) {
+                            if (arr_max[di] == -kInf || arr_min[gi] == kInf) continue;
+                            args.constrained_transition = slew_max[di];
+                            args.related_transition = slew_min[gi];
+                            double margin = table.lookup(args);
+                            double required = arr_min[gi] - margin;
+                            cands.push_back({static_cast<int>(n), e, true, "setup", arr_max[di], required, required - arr_max[di], 0, 0, margin, 0});
+                        } else {
+                            if (arr_min[di] == kInf || arr_max[gi] == -kInf) continue;
+                            args.constrained_transition = slew_min[di];
+                            args.related_transition = slew_max[gi];
+                            double margin = table.lookup(args);
+                            double required = arr_max[gi] + margin;
+                            cands.push_back({static_cast<int>(n), e, false, "hold", arr_min[di], required, arr_min[di] - required, 0, 0, margin, 0});
+                        }
+                    }
+                    continue;
+                }
                 bool rising = arc.type == TimingType::SETUP_RISING || arc.type == TimingType::HOLD_RISING ||
                               arc.type == TimingType::RECOVERY_RISING || arc.type == TimingType::REMOVAL_RISING;
                 Edge ce = rising ? RISE : FALL;
@@ -655,8 +887,10 @@ class Timer {
             path.end_kind = "output port clocked by " + res.clock_name;
         } else {
             path.endpoint = nodeName(c.node);
+            bool latch_data = end.inst >= 0 && nl.instances[end.inst].cell->is_latch;
             path.end_kind = (c.check == "recovery" || c.check == "removal") ? c.check + " check against rising-edge clock " + res.clock_name
-                                                                            : "rising edge-triggered flip-flop clocked by " + res.clock_name;
+                            : latch_data ? "latch data input, checked against its enable"
+                                         : "rising edge-triggered flip-flop clocked by " + res.clock_name;
         }
         return path;
     }
@@ -666,12 +900,29 @@ public:
 
     TimingResult run() {
         auto t0 = std::chrono::steady_clock::now();
+        resolveDisables();
         build();
         auto t1 = std::chrono::steady_clock::now();
-        initialize();
-        propagate();
         std::vector<Candidate> cands;
-        checkAll(cands);
+        if (sdc.exceptions.empty() && sdc.disables.empty()) {
+            initialize();
+            propagate();
+            checkAll(cands);
+        } else {
+            // a reference pass without the exceptions, to count the endpoint checks they relax or remove
+            use_exceptions = false;
+            auto ref = pass({}, {});
+            use_exceptions = true;
+            cands = timeWithExceptions();
+            std::map<std::pair<int, bool>, double> before, after;
+            for (const auto& c : ref) { auto k = std::make_pair(c.node, c.max); if (!before.count(k) || c.slack < before[k]) before[k] = c.slack; }
+            for (const auto& c : cands) { auto k = std::make_pair(c.node, c.max); if (!after.count(k) || c.slack < after[k]) after[k] = c.slack; }
+            for (const auto& [k, sl] : before) {
+                auto it = after.find(k);
+                if (it == after.end()) res.exception_removed++;
+                else if (it->second > sl + 0.5) res.exception_relaxed++;
+            }
+        }
 
         // Per endpoint pin: worst over its edges and check kinds, for WNS / TNS
         std::map<std::pair<int, bool>, double> worst;
@@ -717,6 +968,23 @@ public:
             }
         }
         res.clock_skew = hi > lo ? hi - lo : 0;
+
+        if (options.net_slack) {
+            // walk each setup endpoint's worst path back; a node already given a slack no better than
+            // this one has had its whole (fixed) predecessor chain marked, so the walk stops there
+            res.net_setup_slack.assign(nl.netCount(), kInf);
+            std::vector<double> node_slack(nodes.size() * 2, kInf);
+            for (const Candidate& c : cands) {
+                if (!c.max) continue;
+                for (int i = c.node * 2 + c.edge; i >= 0; i = pred_max[i]) {
+                    if (node_slack[i] <= c.slack) break;
+                    if (clock_net[i / 2]) break;   // the launching clock pin: clock nets are not data nets
+                    node_slack[i] = c.slack;
+                    int net = nodes[i / 2].net;
+                    if (net > CellNetlist::kConst1) res.net_setup_slack[net] = std::min(res.net_setup_slack[net], c.slack);
+                }
+            }
+        }
 
         std::stable_sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.slack < b.slack; });
         std::map<int, bool> seen_max, seen_min;   // one path per endpoint pin
@@ -780,6 +1048,12 @@ void printTimingResult(std::ostream& out, const TimingResult& r) {
             << "), skew " << f2(r.clock_skew) << " ps\n";
     }
     for (const auto& w : r.warnings) out << "Warning:  " << w << "\n";
+    if (!r.exception_notes.empty()) {
+        out << "Timing exceptions:";
+        for (size_t k = 0; k < r.exception_notes.size(); ++k) out << (k ? "; " : " ") << r.exception_notes[k];
+        out << ". Excluded: " << r.exception_removed << " endpoint checks with no timed path left, " << r.exception_relaxed
+            << " with more slack\n";
+    }
     out << "\n";
     for (const auto& p : r.setup_paths) printTimingPath(out, p);
     for (const auto& p : r.hold_paths) printTimingPath(out, p);

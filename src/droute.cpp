@@ -20,6 +20,45 @@
 
 namespace {
 
+// A worker's search arrays are sparse: pages of 4096 nodes, allocated when a search first writes
+// into them. A search stays inside its window, so a worker holds memory for the windows it has
+// routed, not the whole die, and drops it all between nets once it holds more than its share of
+// the budget (a dropped page reads as never seen, which every search stamp already treats as such).
+template <typename T>
+struct Sparse {
+    static constexpr int kShift = 12;
+    static constexpr size_t kPage = size_t(1) << kShift;
+    std::vector<std::unique_ptr<T[]>> pages;
+    T fill{};
+    size_t held = 0;   // pages allocated
+    void init(size_t n, T f) {
+        pages.clear();
+        pages.resize((n >> kShift) + 1);
+        fill = f;
+        held = 0;
+    }
+    T get(size_t n) const {
+        const T* p = pages[n >> kShift].get();
+        return p ? p[n & (kPage - 1)] : fill;
+    }
+    T& at(size_t n) {
+        auto& p = pages[n >> kShift];
+        if (!p) {
+            p.reset(new T[kPage]);
+            std::fill(p.get(), p.get() + kPage, fill);
+            held++;
+        }
+        return p[n & (kPage - 1)];
+    }
+    void clear() {
+        if (!held) return;
+        for (auto& p : pages) p.reset();
+        held = 0;
+    }
+    size_t bytes() const { return held * kPage * sizeof(T); }
+};
+
+
 double msSince(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
@@ -860,9 +899,9 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
 
     // Per-thread search workspace (compact uint16_t stamps keep memory low for multi-thread & 10-way parallel runs)
     struct SearchCtx {
-        std::vector<float> dist;
-        std::vector<Node> parent;
-        std::vector<uint16_t> seen, mark, target;
+        Sparse<float> dist;
+        Sparse<Node> parent;
+        Sparse<uint16_t> seen, mark, target;
         std::vector<int> in_guide, in_layer_guide;
         FastMinHeap pq;
         std::vector<Node> path, tree;
@@ -871,11 +910,11 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         long stat_pops = 0, stat_searches = 0, stat_fallbacks = 0;
 
         void init(size_t N, size_t gsize, size_t glsize) {
-            dist.assign(N, 0.0f);
-            parent.assign(N, kNone);
-            seen.assign(N, 0);
-            mark.assign(N, 0);
-            target.assign(N, 0);
+            dist.init(N, 0.0f);
+            parent.init(N, kNone);
+            seen.init(N, 0);
+            mark.init(N, 0);
+            target.init(N, 0);
             in_guide.assign(gsize, -1);
             in_layer_guide.assign(glsize, -1);
             pq.h.reserve(4096);
@@ -884,39 +923,40 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         }
         uint16_t nextSearch() {
             if (++search == 65535) {
-                std::fill(seen.begin(), seen.end(), 0);
-                std::fill(target.begin(), target.end(), 0);
+                seen.clear();
+                target.clear();
                 search = 1;
             }
             return search;
         }
+        size_t bytes() const { return dist.bytes() + parent.bytes() + seen.bytes() + mark.bytes() + target.bytes(); }
+        void trim(size_t cap) {   // between nets only
+            if (bytes() <= cap) return;
+            dist.clear(); parent.clear(); seen.clear(); mark.clear(); target.clear();
+            trims++;
+        }
+        long trims = 0;
         uint16_t nextMark() {
             if (++mark_stamp == 65535) {
-                std::fill(mark.begin(), mark.end(), 0);
+                mark.clear();
                 mark_stamp = 1;
             }
             return mark_stamp;
         }
     };
 
-    // Each worker has its own full-grid workspace (~14 bytes a node): cap the workers so they fit
-    // in FASTPNR_WORKSPACE_MB (default 1536 MB, or half the free memory if less) instead of running
-    // the machine out of memory
+    // Each worker's search workspace is sparse (see Sparse): it holds about 14 bytes a node for the
+    // windows it has searched. The workers share FASTPNR_WORKSPACE_MB (default 1536 MB, or half the
+    // free memory if less); a worker over its share drops its pages before its next net. So the
+    // thread count is not limited by the die size, as it was with a full-grid workspace per worker.
     int n_threads = std::max(1, opt.threads);
+    size_t ctx_cap = 0;
     {
-        const double per_ctx_mb = N * (sizeof(float) + sizeof(Node) + 3 * sizeof(uint16_t)) / 1048576.0;
         double budget = 1536;
-        // and at most half of the memory free right now (other jobs, such as KLayout, may share the machine)
         long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
         if (pages > 0 && page > 0) budget = std::min(budget, 0.5 * static_cast<double>(pages) * page / 1048576.0);
         if (const char* b = std::getenv("FASTPNR_WORKSPACE_MB")) budget = std::max(1.0, std::atof(b));
-        int fit = std::max(1, static_cast<int>(budget / std::max(per_ctx_mb, 1e-9)));
-        if (fit < n_threads) {
-            res.notes.push_back("detailed routing on " + std::to_string(fit) + " threads, not " + std::to_string(n_threads) + ": each needs " +
-                                std::to_string(static_cast<int>(per_ctx_mb)) + " MB of search workspace (FASTPNR_WORKSPACE_MB raises the " +
-                                std::to_string(static_cast<int>(budget)) + " MB budget)");
-            n_threads = fit;
-        }
+        ctx_cap = static_cast<size_t>(std::max(16.0, budget / n_threads) * 1048576.0);
     }
     std::vector<SearchCtx> ctxs;
     auto ensureWorkers = [&](int count) {
@@ -1006,8 +1046,9 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         return base * g * (1.0 + hist[n]) * (1.0 + pres * conflict);
     };
     auto occupy = [&](SearchCtx& ctx, RNet& net, int id, Node n) {
-        if (ctx.mark[n] == ctx.mark_stamp) return;
-        ctx.mark[n] = ctx.mark_stamp;
+        uint16_t& mk = ctx.mark.at(n);
+        if (mk == ctx.mark_stamp) return;
+        mk = ctx.mark_stamp;
         net.used.push_back(n);
         occ[n]++;
         who[n] = id;
@@ -1032,7 +1073,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         const uint16_t cur_search = ctx.nextSearch();
         int tx0 = 1 << 30, ty0 = 1 << 30, tx1 = -1, ty1 = -1;
         for (Node t : p.terms) {
-            ctx.target[t] = cur_search;
+            ctx.target.at(t) = cur_search;
             tx0 = std::min(tx0, G.I(t)); tx1 = std::max(tx1, G.I(t));
             ty0 = std::min(ty0, G.J(t)); ty1 = std::max(ty1, G.J(t));
         }
@@ -1044,9 +1085,9 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         auto h = [&](Node n) { return hAt(G.I(n), G.J(n)); };
         ctx.pq.clear();
         for (Node s : tree) {
-            ctx.seen[s] = cur_search;
-            ctx.dist[s] = 0.0f;
-            ctx.parent[s] = kNone;
+            ctx.seen.at(s) = cur_search;
+            ctx.dist.at(s) = 0.0f;
+            ctx.parent.at(s) = kNone;
             ctx.pq.push({static_cast<float>(h(s)), 0.0f, s});
         }
         Node found = kNone;
@@ -1055,8 +1096,9 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
             AstarItem top = ctx.pq.pop();
             Node n = top.n;
             ctx.stat_pops++;
-            if (top.d > ctx.dist[n]) continue;   // stale
-            if (ctx.target[n] == cur_search) { found = n; break; }
+            const float dn = ctx.dist.get(n);
+            if (top.d > dn) continue;   // stale
+            if (ctx.target.get(n) == cur_search) { found = n; break; }
             const uint32_t l = n / plane32;
             const uint32_t r2 = n - l * plane32;
             const uint32_t ju = r2 / nx32;
@@ -1090,12 +1132,14 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
                 const Nb& e = nb[q];
                 Node m = e.m;
                 if (!usable(m, id)) continue;
-                if (e.l == 0 && ctx.target[m] != cur_search) continue;   // Metal1 only at this pin's access points
-                float c = static_cast<float>(ctx.dist[n] + nodeCostAt(ctx, m, e.i, e.j, e.l, id, e.base, all_guides));
-                if (ctx.seen[m] == cur_search && ctx.dist[m] <= c) continue;
-                ctx.seen[m] = cur_search;
-                ctx.dist[m] = c;
-                ctx.parent[m] = n;
+                if (e.l == 0 && ctx.target.get(m) != cur_search) continue;   // Metal1 only at this pin's access points
+                float c = static_cast<float>(dn + nodeCostAt(ctx, m, e.i, e.j, e.l, id, e.base, all_guides));
+                uint16_t& sm = ctx.seen.at(m);
+                float& dm = ctx.dist.at(m);
+                if (sm == cur_search && dm <= c) continue;
+                sm = cur_search;
+                dm = c;
+                ctx.parent.at(m) = n;
                 ctx.pq.push({c + static_cast<float>(hAt(e.i, e.j)), c, m});
             }
         }
@@ -1103,13 +1147,13 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
             if (trace_search) {
                 int reached = 0;
                 double best_h = 1e300;
-                for (size_t q = 0; q < N; ++q) if (ctx.seen[q] == cur_search) { reached++; best_h = std::min(best_h, h(static_cast<Node>(q))); }
+                for (size_t q = 0; q < N; ++q) if (ctx.seen.get(q) == cur_search) { reached++; best_h = std::min(best_h, h(static_cast<Node>(q))); }
                 fprintf(stderr, "   search failed: %d nodes reached, closest %.2f um from the pin, window %d..%d x %d..%d\n", reached, best_h / lef.dbu, i0, i1, j0, j1);
             }
             return false;
         }
         ctx.path.clear();
-        for (Node n = found; n != kNone; n = ctx.parent[n]) ctx.path.push_back(n);
+        for (Node n = found; n != kNone; n = ctx.parent.get(n)) ctx.path.push_back(n);
         for (size_t q = 0; q + 1 < ctx.path.size(); ++q) net.edges.push_back({ctx.path[q + 1], ctx.path[q]});
         for (Node n : ctx.path) occupy(ctx, net, id, n);
         return true;
@@ -1125,6 +1169,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     auto routeNet = [&](SearchCtx& ctx, int id, int margin, bool allow_fallback) -> bool {
         RNet& net = nets[id];
         touched[id] = 1;
+        ctx.trim(ctx_cap);
         ctx.nextMark();
         bool all_guides = (guide_of[net.netlist_net] < 0);
         if (!all_guides) {
@@ -1217,11 +1262,16 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         pass_tick = std::chrono::steady_clock::now();
         progress::log("detailed routing: %s, %zu of %zu nets (%.0f%%)", pass_name.c_str(), pass_done, pass_total, 100.0 * pass_done / pass_total);
     };
+    long late_skipped = 0;
     auto routeBatch = [&](const std::vector<int>& batch, int margin, bool ripup) {
         pass_done = 0;
         pass_total = batch.size();
         pass_tick = std::chrono::steady_clock::now();
+        // past the time limit (-time-limit) a pass stops: a net not yet re-routed keeps its old route,
+        // and in the first pass a net not yet routed stays unrouted (reported as unconnected)
+        auto late = [&]() { return std::chrono::steady_clock::now() >= opt.deadline; };
         auto serial = [&](int id) {
+            if (late()) { late_skipped++; return; }
             if (ripup) ripUp(nets[id]);
             routeNet(ctxs[0], id, margin, true);
             tick(1);
@@ -1257,6 +1307,7 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
             if (!placed) waves.push_back({b});
         }
         for (const auto& w : waves) {
+            if (late()) { late_skipped += static_cast<long>(w.size()); continue; }
             if (w.size() < 4) {
                 for (const Box& b : w) serial(b.id);
                 continue;
@@ -1285,7 +1336,9 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
             }
             for (auto& th : pool) th.join();
             for (size_t idx = 0; idx < w.size(); ++idx) {
-                if (deferred[idx]) routeNet(ctxs[0], w[idx].id, margin, true);
+                if (!deferred[idx]) continue;
+                if (late()) { late_skipped++; continue; }   // left unrouted: the slow whole-die retry is skipped
+                routeNet(ctxs[0], w[idx].id, margin, true);
             }
             tick(w.size());
         }
@@ -1427,7 +1480,11 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
     }
     int stall = 0;
     std::vector<int> victim_list;
-    for (int it = 1; it <= opt.max_iterations && best > 0; ++it) {
+    if (late_skipped) {
+        progress::log("detailed routing: time limit reached in the first pass, %ld nets left unrouted; no negotiation", late_skipped);
+        res.notes.push_back(std::to_string(late_skipped) + " nets left unrouted at the time limit (-time-limit)");
+    }
+    for (int it = 1; it <= opt.max_iterations && best > 0 && !late_skipped; ++it) {
         res.iterations = it;
         std::vector<char> bad(nets.size(), 0);
         conflicts(&bad);
@@ -1472,6 +1529,12 @@ DrouteResult detailedRoute(const Floorplan& fp, const CellNetlist& nl, const Lef
         }
         if (c < best && !(victim_list.size() <= 30 && best - c <= 4 && c > 4)) { best = c; stall = 0; }
         else { if (c < best) best = c; if (++stall >= opt.patience) break; }
+        if (std::chrono::steady_clock::now() >= opt.deadline) {
+            progress::log("detailed routing: time limit reached after round %d, %ld conflicts left", it, c);
+            if (late_skipped) res.notes.push_back(std::to_string(late_skipped) + " net routes skipped at the time limit (kept their earlier route, or left unrouted)");
+            res.notes.push_back("negotiation stopped by the time limit (-time-limit) after " + std::to_string(it) + " rounds");
+            break;
+        }
     }
     res.conflicts = conflicts(nullptr);
     res.shorts = shorts;

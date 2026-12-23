@@ -357,7 +357,7 @@ Full-flow benchmarks, OpenROAD on 16 threads, are in the main README (`tools/ben
 Both layouts are judged by the same IHP KLayout DRC deck, and fastpnr's also passes LVS.
 TritonRoute uses fewer vias and slightly less wire. Part of the difference is that it also routes on Metal1. fastpnr never does, so every pin costs a Via1 and every turn a via. Raising our via cost barely changes the count.
 
-**Memory.** Each detailed-routing thread has its own search workspace over the whole grid, about 14 bytes per node. On a 6x4 Tiny Tapeout tile that is about 250 MB per thread, so `-j 16` would need about 4 GB. The threads are therefore capped to fit in `FASTPNR_WORKSPACE_MB` (default 1536), and a note says so.
+**Memory.** Each detailed-routing thread has its own search workspace, about 14 bytes per node, but only for the areas its searches reach: it is allocated in pages of 4,096 nodes on first use. The threads share `FASTPNR_WORKSPACE_MB` (default 1536). A thread over its share drops its pages before its next net, so the thread count no longer depends on the die size. The routes are identical to a full-grid workspace's.
 
 ## Clock tree (`cts.cpp`, `-cts`)
 
@@ -392,6 +392,34 @@ Then the hold repair below adds delay cells for what is left.
 Before useful skew, hold at the fast corner starts at −410 ps. After it, the worst left for delay cells is −93 ps. Those are mostly the SRAM data inputs: the SRAM holds its inputs long after its clock edge, more than 8 pads can cover. Setup still passes at every corner.
 
 On a dense tile with thousands of flip-flops, the clock built on the placement made the estimate before routing close enough that the repair after routing needed a few dozen delay cells instead of hundreds.
+
+## Timing-driven placement, setup repair and congestion repair (`-sdc`)
+
+Each of these steps measures first and acts only where the measurement says so. A design that meets setup and routes without overflow goes through them unchanged and pays only for one timing run.
+
+**Timing-driven placement.** After the first placement, lsta times the design at the slow corner, with each net's wire estimated from the placement (the same estimate the hold repair uses). Every net then gets the worst setup slack of the endpoints whose worst path runs through it. Nets on failing paths, or within 5% of the period of failing, pull harder in the placer's spring model: the weight grows with how far the net is from meeting timing, and it builds up over the rounds, so a net critical twice pulls harder than one critical once (at most 16 times a plain net). The design is placed again up to six times, the round with the best worst slack is kept, and its weights stay for every later re-placement (for example, after hold repair).
+
+**Setup repair.** With the placement fixed, rounds of two batched fixes run, each timed and kept only when the timing improves:
+1. *Sizing:* the drivers of failing nets go one drive strength up (`nand2_1` to `nand2_2`, for example).
+2. *Load isolation:* on a failing net, the loads with at least 10% of the period to spare move behind a new buffer, so the driver on the critical path sees less load.
+
+A batch that makes things worse is undone and tried again on the worst quarter only. When a round finds nothing that helps, repair stops. The design is then placed again with the new cells.
+
+**Timing-driven routing.** Just before global routing, the design is timed once more. Nets on failing paths are routed first, the most critical first, and each gcell edge costs them more, so they take fewer detours and other nets give way in the negotiation.
+
+**Congestion repair.** When global routing ends with overflow, the router reports how full each gcell is. Cells in gcells over capacity count for more area when the placer spreads the design, in proportion to how far over the gcell is, so those regions empty out. Cells elsewhere are untouched: there is no design-wide rule. Placement and global routing run again, for up to 3 rounds, and the round with the least overflow is kept. Global routing also stops on its own when the overflow has fallen less than 3% over 8 rounds, or when at its rate over those 8 rounds it cannot reach zero in the rounds left, instead of spending its remaining rounds on a route that will not converge. Both rules, and congestion repair itself, apply only when the overflow is above 0.2% of the gcell edges: a small overflow clears unevenly, and detailed routing absorbs what is left.
+
+**Detailed-routing memory.** Each routing thread's search arrays are allocated in pages of 4,096 nodes, only where its searches go. A thread holds memory for the windows it has routed, not for the whole die. When it holds more than its share of `FASTPNR_WORKSPACE_MB`, it drops its pages before its next net. Routes are identical to the full-grid version (same wire and via count on `alu`), and the thread count no longer depends on the die size.
+
+Results on `alu` (13k cells) with a 20.5 ns clock, `-cts -fix-hold -j 4`, timed after routing at the slow corner:
+
+| Run | Setup at slow | Failing endpoints | Total time |
+|---|---|---|---|
+| `-no-timing-driven -no-setup-repair` | −6680 ps | 57 | 179 s |
+| timing-driven placement and routing | −4491 ps | 49 | 218 s |
+| plus setup repair (default) | −1632 ps | 24 | 92 s |
+
+The last run is also the fastest, because the repaired placement was easier to route.
 
 ## Timing and hold repair (`-sdc`, `-fix-hold`)
 
@@ -483,7 +511,7 @@ OpenROAD takes 285 ms in total and 64 ms for the floorplan step itself. Its run 
 
 - Fewer vias: short Metal1 connections inside and between neighbouring cells.
 - GPU routing: batches of nets whose bounding boxes do not overlap, one thread block per net. This needs the CUDA toolkit.
-- Timing-driven routing with lsta: critical nets first, shorter and on fewer vias.
+- Timing-driven detailed routing: today only global routing orders nets by timing; the detailed router follows its guides.
 - A fast design-rule check of fastpnr's own geometry, so IHP's KLayout deck (15–30 min on an 8x4 tile) is needed only for sign-off.
 - Antenna repair when a gate has no room for a diode nearby: today that gate is reported and left failing.
 - One tie cell shared by nearby pins (today: one per pin, about 1,400 on a design with many unused resets).
